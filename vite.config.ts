@@ -35,7 +35,19 @@ export default defineConfig(async () => ({
       : undefined,
     watch: {
       // 3. tell vite to ignore watching `src-tauri`
-      ignored: ["**/src-tauri/**"],
+      ignored: [
+        "**/src-tauri/**",
+        // Agent worktrees are full checkouts of this repo living *under* the
+        // project root. Watching them makes chokidar open a directory handle
+        // per worktree per source dir — with a dozen live worktrees that runs
+        // the dev server into six figures of handles and the WebView locks up
+        // on reload. Nothing under here is ever served.
+        "**/.claude/**",
+        // E2E runtime artifacts churn constantly while the suite runs.
+        "**/e2e/.state/**",
+        "**/e2e/.report/**",
+        "**/e2e/.artifacts/**",
+      ],
     },
   },
 }));
