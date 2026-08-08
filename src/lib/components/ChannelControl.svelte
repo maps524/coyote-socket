@@ -189,7 +189,7 @@
   }
 </script>
 
-<div class="bg-card border rounded-lg overflow-hidden {channel === 'A' ? 'border-primary/30' : 'border-secondary/30'}">
+<div data-testid={`channel-${channel.toLowerCase()}-card`} class="bg-card border rounded-lg overflow-hidden {channel === 'A' ? 'border-primary/30' : 'border-secondary/30'}">
   <!-- Header -->
   <div class="flex items-center justify-between px-3 py-1.5 border-b {channel === 'A' ? 'bg-primary/10 border-primary/30' : 'bg-secondary/10 border-secondary/30'}">
     <div class="flex items-center gap-1.5">

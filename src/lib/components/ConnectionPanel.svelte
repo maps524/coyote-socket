@@ -135,6 +135,7 @@
 
       <!-- Connection Button for compact mode -->
       <Button
+        data-testid="input-open"
         onclick={toggleConnection}
         variant={isConnected ? 'destructive' : 'default'}
         size="sm"

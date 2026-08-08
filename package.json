@@ -25,9 +25,15 @@
     "release": "node scripts/release.js patch",
     "release:patch": "node scripts/release.js patch",
     "release:minor": "node scripts/release.js minor",
-    "release:major": "node scripts/release.js major"
+    "release:major": "node scripts/release.js major",
+    "test:e2e": "node e2e/run.mjs",
+    "test:e2e:smoke": "node e2e/run.mjs --grep @smoke",
+    "test:e2e:fast": "node e2e/run.mjs --no-vite-restart",
+    "test:e2e:report": "playwright show-report e2e/.report",
+    "test:e2e:device": "node e2e/run.mjs --grep @device --allow-device --device"
   },
   "devDependencies": {
+    "@playwright/test": "^1.55.0",
     "@sveltejs/vite-plugin-svelte": "^7.2.0",
     "@tailwindcss/postcss": "^4.3.3",
     "@tauri-apps/cli": "^2.0.0",

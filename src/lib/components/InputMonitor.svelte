@@ -214,7 +214,7 @@
   }
 </script>
 
-<div class="bg-card border border-border rounded-lg overflow-hidden {compact ? 'text-xs' : ''}">
+<div data-testid="input-monitor" class="bg-card border border-border rounded-lg overflow-hidden {compact ? 'text-xs' : ''}">
   <!-- Header -->
   <div class="flex items-center justify-between px-3 py-2 bg-muted/30 border-b border-border">
     <div class="flex items-center gap-2">

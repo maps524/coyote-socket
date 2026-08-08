@@ -56,3 +56,8 @@ scripts/setup-local.js
 
 # tauri-panels skill screenshot scratch output
 .claude/tmp/
+
+# E2E (CDP/Playwright) suite runtime artifacts — never commit user-data snapshots
+e2e/.report/
+e2e/.state/
+e2e/.artifacts/

@@ -503,6 +503,12 @@
     hmrReloading = false;
     console.log('[Settings] settingsLoaded set to true, hmrReloading reset after tick');
 
+    // E2E readiness signal: initial get_app_settings + get_presets have resolved
+    // and stores are populated. The CDP test harness gates every connect/reload on
+    // [data-app-ready] instead of a mount-timing sleep. Do NOT gate this on
+    // presets.length — a fresh/empty preset file is a valid ready state.
+    document.documentElement.dataset.appReady = '1';
+
     // Start resolved-state tracking for range slider indicators (10Hz
     // post-resolver snapshot from backend, RAF-smoothed for display).
     startResolvedTracking();
@@ -1627,7 +1633,7 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
-<main class="h-screen w-full bg-background text-foreground overflow-hidden flex flex-col">
+<main data-testid="app-root" class="h-screen w-full bg-background text-foreground overflow-hidden flex flex-col">
   <!-- Compact Header -->
   <header class="border-b border-border bg-card/50 backdrop-blur-sm w-full">
     <div class="w-full px-4 py-3 max-w-[1920px] mx-auto">
@@ -1669,6 +1675,7 @@
           <!-- Pause/Play Button -->
           <Tooltip content={outputPaused ? `Resume output <code>${shortcuts.toggleOutputPause === ' ' ? 'Space' : shortcuts.toggleOutputPause}</code>` : `Pause output <code>${shortcuts.toggleOutputPause === ' ' ? 'Space' : shortcuts.toggleOutputPause}</code>`} side="bottom">
             <button
+              data-testid="output-pause"
               onclick={toggleOutputPause}
               class="flex items-center justify-center h-[26px] w-[26px] rounded-full transition-all
                      {outputPaused
@@ -1684,6 +1691,7 @@
           </Tooltip>
 
           <Button
+            data-testid="settings-gear"
             variant="ghost"
             size="icon"
             onclick={() => settingsOpen = true}
@@ -1712,11 +1720,12 @@
       <!-- Output Options -->
       <div class="flex items-center gap-4">
           <!-- Preset Selector -->
-          <div class="flex h-7 pr-1 rounded border border-border overflow-hidden bg-background/50">
+          <div data-testid="preset-bar" class="flex h-7 pr-1 rounded border border-border overflow-hidden bg-background/50">
             <span class="text-xs text-muted-foreground px-2 flex items-center border-r border-border bg-muted/30">Preset</span>
             <div class="flex flex-1">
               {#if isAddingPreset}
                 <input
+                  data-testid="preset-name-input"
                   type="text"
                   bind:value={newPresetName}
                   placeholder="Preset name"
@@ -1724,6 +1733,7 @@
                   onkeydown={(e) => e.key === 'Enter' && saveNewPreset()}
                 />
                 <button
+                  data-testid="preset-save"
                   onclick={saveNewPreset}
                   disabled={!newPresetName.trim()}
                   class="w-7 shrink-0 flex items-center justify-center bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 border-l border-border"
@@ -1757,6 +1767,7 @@
                   <Plus class="h-3.5 w-3.5" />
                 </button>
                 <button
+                  data-testid="preset-reorder-open"
                   onclick={openReorderDialog}
                   class="w-7 shrink-0 flex items-center justify-center hover:bg-background/50 border-l border-border"
                   title="Reorder presets"
@@ -1785,6 +1796,7 @@
                 Engine
               </span>
               <select
+                data-testid="engine-select"
                 class="preset-select py-1 pl-2 pr-1 mr-1 text-xs bg-transparent border-none outline-hidden cursor-pointer"
                 bind:value={$generalSettings.processingEngine}
               >
@@ -2279,6 +2291,8 @@
           {@const binding = gamepadBindings[bindKey]}
           {@const capture = rebindCapture?.action === bindKey && rebindCapture?.source === 'gamepad' ? rebindCapture : null}
           <div
+            data-testid="reorder-row"
+            data-preset-name={preset.name}
             animate:flip={{ duration: REORDER_FLIP_MS }}
             class="flex items-center gap-2 px-2 py-2 rounded border border-border bg-muted/30 cursor-grab active:cursor-grabbing"
           >
@@ -2320,7 +2334,7 @@
               <Popover bind:open={deleteConfirmOpen[preset.id]} align="end" compact={true} contentClass="w-[220px]! min-w-0">
                 {#snippet trigger()}
                                     <button
-                    
+                    data-testid="reorder-delete"
                     type="button"
                     class="w-7 h-7 flex items-center justify-center rounded text-muted-foreground hover:text-destructive hover:bg-destructive/10 cursor-pointer"
                     title="Delete preset"
