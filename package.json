@@ -22,6 +22,7 @@
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "node scripts/build.js",
+    "tauri:build:snapshot": "node scripts/snapshot-build.js",
     "release": "node scripts/release.js patch",
     "release:patch": "node scripts/release.js patch",
     "release:minor": "node scripts/release.js minor",
@@ -46,5 +47,9 @@
     "clsx": "^2.0.0",
     "tailwind-merge": "^2.0.0",
     "tailwind-variants": "^0.1.18"
+  },
+  "allowScripts": {
+    "esbuild@0.21.5": true,
+    "svelte-preprocess@5.1.4": true
   }
 }

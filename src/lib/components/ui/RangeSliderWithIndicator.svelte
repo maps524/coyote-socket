@@ -156,17 +156,22 @@
       const actualFreq = 1000 / period;
       return `${actualFreq.toFixed(1)} Hz`;
     } else if (isIntensity) {
-      return `${Math.round(value / 2)}%`;
+      return formatIntensityPercent(value);
     } else {
       return `${Math.round(value)}`;
     }
+  }
+
+  // One device step is 0.5%. An integer percent hides every other flick.
+  function formatIntensityPercent(value: number): string {
+    return `${(value / 2).toFixed(1)}%`;
   }
 
   // Format intensity range display: "{distance} | {max}"
   function formatIntensityRange(minVal: number, maxVal: number): string {
     const distance = (maxVal - minVal) / 2;
     const maximum = maxVal / 2;
-    return `${Math.round(distance)}% | ${Math.round(maximum)}%`;
+    return `${distance.toFixed(1)}% | ${maximum.toFixed(1)}%`;
   }
 
   // Handle axis button click (radio button behavior - click again to deselect)
@@ -304,15 +309,36 @@
     });
   }
 
+  // The native thumb follows the pointer even after the stored value stops
+  // changing, so write the clamped value back onto the input.
+  function clampFloor(value: number): number {
+    return Math.max(min, Math.min(maxValue - step, value));
+  }
+
+  function clampCeiling(value: number): number {
+    return Math.min(max, Math.max(minValue + step, value));
+  }
+
+  let pinGeneration = 0;
+
+  function pinInputValue(target: HTMLInputElement, value: number) {
+    const pinned = String(value);
+    const generation = ++pinGeneration;
+    target.value = pinned;
+    requestAnimationFrame(() => {
+      if (generation === pinGeneration && target.value !== pinned) {
+        target.value = pinned;
+      }
+    });
+  }
+
   // Handle min range change
   function handleMinInput(event: Event) {
     const target = event.target as HTMLInputElement;
-    const newValue = Number(target.value);
-
-    if (newValue < maxValue) {
-      minValue = newValue;
-    } else {
-      minValue = maxValue - step;
+    const raw = Number(target.value);
+    minValue = clampFloor(raw);
+    if (minValue !== raw) {
+      pinInputValue(target, minValue);
     }
 
     dispatch('rangeChange', { min: minValue, max: maxValue });
@@ -330,12 +356,10 @@
   // Handle max range change
   function handleMaxInput(event: Event) {
     const target = event.target as HTMLInputElement;
-    const newValue = Number(target.value);
-
-    if (newValue > minValue) {
-      maxValue = newValue;
-    } else {
-      maxValue = minValue + step;
+    const raw = Number(target.value);
+    maxValue = clampCeiling(raw);
+    if (maxValue !== raw) {
+      pinInputValue(target, maxValue);
     }
 
     dispatch('rangeChange', { min: minValue, max: maxValue });
