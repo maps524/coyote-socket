@@ -47,6 +47,11 @@ export default defineConfig(async () => ({
         "**/e2e/.state/**",
         "**/e2e/.report/**",
         "**/e2e/.artifacts/**",
+        // Agent state and build artifacts, never frontend sources.
+        "**/docs/**",
+        "**/dist/**",
+        "**/target/**",
+        "**/scripts/**",
       ],
     },
   },

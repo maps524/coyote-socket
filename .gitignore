@@ -64,3 +64,4 @@ scripts/setup-local.js
 e2e/.report/
 e2e/.state/
 e2e/.artifacts/
+.claude/scheduled_tasks.lock
