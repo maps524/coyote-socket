@@ -1041,8 +1041,8 @@
       case 'channelBFreqRangeMinDown': adjustFrequencyRangeBound('B', 'min', -5 * m); break;
       case 'channelBFreqRangeMaxUp':   adjustFrequencyRangeBound('B', 'max', 5 * m); break;
       case 'channelBFreqRangeMaxDown': adjustFrequencyRangeBound('B', 'max', -5 * m); break;
-      case 'help':                 helpOpen = true; break;
-      case 'settings':             settingsOpen = true; break;
+      case 'help':                 helpOpen = !helpOpen; break;
+      case 'settings':             settingsOpen = !settingsOpen; break;
       case 'toggleOutputPause':    toggleOutputPause(); break;
       case 'cyclePreset':          cyclePresets(1); break;
       case 'cyclePresetForward':   cyclePresets(1); break;

@@ -221,6 +221,37 @@
     });
   }
 
+  // Input delay (chase). Off-state is `delayMs: undefined` so toggling on with
+  // a zero-value slider stays distinguishable from "disabled" after a
+  // round-trip (settings persist delayEnabled separately from delayMs).
+  // The toggle derives from the round-tripped source, not local state.
+  let delayEnabled = $derived(source.delayMs !== undefined);
+  let delayMs: number = $state(source.delayMs ?? 0);
+
+  function dispatchDelay(next: number | undefined) {
+    dispatch('sourceChange', {
+      ...source,
+      staticValue: staticValue,
+      rangeMin: minValue,
+      rangeMax: maxValue,
+      curve: selectedCurve,
+      curveStrength: curveStrength,
+      midpoint: midpointEnabled,
+      delayMs: next
+    });
+  }
+
+  function handleDelayToggle(event: Event) {
+    const target = event.target as HTMLInputElement;
+    dispatchDelay(target.checked ? delayMs : undefined);
+  }
+
+  // Snap to 25ms steps to match device slot timing.
+  function handleDelayChange(event: CustomEvent<number>) {
+    delayMs = Math.max(0, Math.min(1000, Math.round(event.detail / 25) * 25));
+    dispatchDelay(delayMs);
+  }
+
   // Handle static value change
   function handleStaticInput(event: Event) {
     const target = event.target as HTMLInputElement;
@@ -420,6 +451,7 @@
     selectedCurve = source.curve ?? 'linear';
     curveStrength = source.curveStrength ?? 2.0;
     midpointEnabled = source.midpoint ?? false;
+    delayMs = source.delayMs ?? untrack(() => delayMs); // keep last slider value while disabled
 
     if (source.type === 'linked') {
       selectedSource = source.sourceAxis ?? 'L0';
@@ -616,6 +648,35 @@
           />
         </label>
 
+        <!-- Input Delay toggle: linked value chases its input by N ms -->
+        <label class="mt-2 flex items-center justify-between cursor-pointer">
+          <span class="text-[10px] text-muted-foreground">Input Delay</span>
+          <input
+            type="checkbox"
+            checked={delayEnabled}
+            onchange={handleDelayToggle}
+            class="w-4 h-4 rounded border-border bg-background text-primary focus:ring-primary focus:ring-offset-0 cursor-pointer"
+          />
+        </label>
+
+        {#if delayEnabled}
+        <div class="mt-1 space-y-1">
+          <div class="flex justify-between items-center text-[10px] text-muted-foreground">
+            <span>Lag</span>
+            <span class="font-mono">{delayMs} ms</span>
+          </div>
+          <Slider
+            value={delayMs}
+            min={0}
+            max={1000}
+            step={25}
+            variant={channel === 'A' ? 'primary' : 'secondary'}
+            on:change={handleDelayChange}
+            class="h-3"
+          />
+        </div>
+        {/if}
+
         <!-- Transforms list. Transforms now apply to every link type
              (intensity runs through the engine-tail resolver; frequency /
              balance run through the resolver directly), so there's no
@@ -668,7 +729,7 @@
          where the thumb visually sits at min / max (browsers position the
          thumb's center at min+half-thumb on the left, max-half-thumb on
          the right, not at the absolute edges of the input). -->
-    {#if indicatorValue > 0}
+    {#if isLinked}
     <div
       class="position-indicator absolute top-1/2 pointer-events-none z-20"
       style="left: calc(12px + {indicatorPercent} * (100% - 24px) / 100);"
