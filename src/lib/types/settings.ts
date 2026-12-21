@@ -4,6 +4,8 @@
  */
 
 import type { ParameterSource, CurveType, Transform } from './modulation.js';
+import type { ScriptSettings } from '../stores/scriptPlayer.js';
+export type { ScriptSettings };
 
 export interface SavedBluetoothDevice {
     address: string;
@@ -151,6 +153,8 @@ export interface AppSettings {
     shortcuts: KeyboardShortcuts;
     general?: GeneralSettings;
     gamepadBindings?: GamepadBindings;
+    /** Script player (funscript + VLC/DeoVR). Mirrors settings.rs ScriptSettings. */
+    scripts?: ScriptSettings;
 }
 
 // Note: Default values are defined in Rust (src-tauri/src/settings.rs)

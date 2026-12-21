@@ -11,6 +11,9 @@
   import InputStatusPill from './lib/components/InputStatusPill.svelte';
   import GamepadStatusPill from './lib/components/GamepadStatusPill.svelte';
   import { startGamepadStatusSync, stopGamepadStatusSync } from '$lib/stores/gamepadStatus';
+  import { startScriptPlayerSync, stopScriptPlayerSync } from '$lib/stores/scriptPlayer';
+  import NowPlaying from './lib/components/NowPlaying.svelte';
+  import ScriptsTab from './lib/components/settings/ScriptsTab.svelte';
   import OutputStatusPill from './lib/components/OutputStatusPill.svelte';
   import ChannelControl from './lib/components/ChannelControl.svelte';
   import InputMonitor from './lib/components/InputMonitor.svelte';
@@ -313,6 +316,8 @@
     await startStateSync();
     // Gamepad connect/disconnect feed for the nav status pill
     await startGamepadStatusSync();
+    // Script player status + settings (backend owns playback)
+    await startScriptPlayerSync();
     try {
       const liveState = await getFullState();
       console.log('[StateSync] Live state from backend:', liveState);
@@ -642,6 +647,7 @@
     // Stop state sync event listeners
     stopStateSync();
     stopGamepadStatusSync();
+    stopScriptPlayerSync();
     // Clear output pause event listener
     if (unlistenOutputPause) unlistenOutputPause();
     // Clear all update timers (50ms)
@@ -1848,6 +1854,9 @@
           {/if}
       </div>
 
+      <!-- Script player: what is playing and which axes it drives -->
+      <NowPlaying />
+
       <!-- Channel Controls -->
       <div class="grid grid-cols-2 gap-4">
         <ChannelControl channel="A" compact={true} shortcuts={{
@@ -1886,6 +1895,7 @@
       { value: 'general', label: 'General' },
       { value: 'connection', label: 'Connection' },
       { value: 'buttplug', label: 'Buttplug' },
+      { value: 'scripts', label: 'Scripts' },
       { value: 'shortcuts', label: 'Keyboard Shortcuts' },
       { value: 'gamepad', label: 'Gamepad' }
     ]}>
@@ -1893,6 +1903,8 @@
         <GeneralTab />
       {:else if settingsTab === 'buttplug'}
         <ButtplugTab />
+      {:else if settingsTab === 'scripts'}
+        <ScriptsTab />
       {:else if settingsTab === 'connection'}
         <div class="space-y-4">
           <ConnectionPanel

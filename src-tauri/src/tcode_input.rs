@@ -39,7 +39,13 @@ pub async fn handle_tcode_message(message: &str) -> Option<String> {
         return None;
     }
 
-    let commands = parse_tcode(message);
+    // Axes the script player is driving belong to it: drop inbound T-Code
+    // for them so two sources never fight over one axis. Empty mask (nothing
+    // playing) passes every command untouched.
+    let commands = crate::script::ownership::filter_unowned(
+        parse_tcode(message),
+        crate::script::ownership::owned_mask(),
+    );
     if !commands.is_empty() {
         let state = get_processing_state().await;
         let mut state_guard = state.write().await;

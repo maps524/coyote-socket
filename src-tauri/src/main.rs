@@ -24,6 +24,7 @@ pub(crate) mod net;
 mod processing;
 mod protocol;
 pub(crate) mod resolver;
+pub(crate) mod script;
 mod settings;
 pub(crate) mod settings_convert;
 pub(crate) mod tcode_input;
@@ -1317,7 +1318,15 @@ fn main() {
             // Diagnostic capture commands
             start_diagnostic_capture,
             stop_diagnostic_capture,
-            get_diagnostic_status
+            get_diagnostic_status,
+            // Script player commands
+            script::script_get_settings,
+            script::script_save_settings,
+            script::script_get_status,
+            script::script_nudge,
+            script::script_scan_folders,
+            script::script_rescan,
+            script::script_test_connection
         ])
         .setup(|app| {
             // Initialize the ring buffer logger
@@ -1359,6 +1368,12 @@ fn main() {
                     &app_settings.general.gamepad_engine,
                 );
                 gamepad::set_engine(engine).await;
+            });
+
+            // Script player: restore settings, start the source task (if a
+            // player is chosen) and the playback loop.
+            tauri::async_runtime::spawn(async {
+                script::init().await;
             });
 
             // DEV_URL override: when set (e.g. http://localhost:1421), redirect
