@@ -5,12 +5,22 @@
 //! path WebSocket T-Code uses (`ProcessingState::process_command`), so presets
 //! and `ParameterSource` links keep working unchanged. While it drives an axis
 //! it owns it: inbound WebSocket T-Code for that axis is dropped
-//! (`ownership.rs`). When nothing plays, everything behaves as before.
+//! (`ownership.rs`). It keeps owning through a pause (the script player
+//! overrides external input for the whole video) and releases only after
+//! ramping the axis to 0. When nothing plays, everything behaves as before.
 //!
 //! Tasks:
 //! - one source task (VLC poller or DeoVR connection) feeding [`SourceState`];
 //! - the ~100 Hz player loop ([`run_player_loop`]) that loads scripts on media
-//!   change, samples each owned axis and writes it, and publishes status.
+//!   change, runs [`player::PlayerCore`] and applies its writes, and
+//!   publishes status.
+//!
+//! Writes carry `interval_ms: None`. At 100 Hz each sample already *is* the
+//! curve, so it is fed to the engine as dense instantaneous samples: the
+//! selected engine's downsampler (and peak-fill strategy) shapes them into
+//! the 25 ms device slots. A T-Code `I<n>` ramp per sample would instead make
+//! the V2 ramp the authority for every window, bypass the downsampler, and
+//! add up to one interval of lag for no gain in smoothness.
 
 pub mod clock;
 pub mod deovr;
@@ -33,7 +43,7 @@ use tauri::Emitter;
 use crate::settings::{ScriptAxisSettings, ScriptSettings};
 use crate::{get_app_handle, log_info, log_warn};
 use library::{FolderReport, Library};
-use player::{AxisDriver, TickInput};
+use player::{AxisDriver, CoreInput, PlayerCore, Snapshot};
 use sampler::Sampler;
 use source::{now_ms, LinkState, SourceState};
 
@@ -50,13 +60,13 @@ const DEOVR_MIN_EXTRAPOLATION_MS: f64 = 1200.0;
 // Shared state
 // ---------------------------------------------------------------------------
 
+/// What a source connection is keyed on: changing any of it reconnects.
 #[derive(Debug, Clone, PartialEq)]
 struct SourceKey {
     kind: String,
     host: String,
     port: u16,
     password: String,
-    cap_ms: u32,
 }
 
 impl SourceKey {
@@ -67,25 +77,14 @@ impl SourceKey {
                 host: s.vlc_host.trim().to_string(),
                 port: s.vlc_port,
                 password: s.vlc_password.clone(),
-                cap_ms: s.max_extrapolation_ms,
             }),
             "deovr" => Some(Self {
                 kind: "deovr".into(),
                 host: s.deovr_host.trim().to_string(),
                 port: s.deovr_port,
                 password: String::new(),
-                cap_ms: s.max_extrapolation_ms,
             }),
             _ => None,
-        }
-    }
-
-    fn cap(&self) -> f64 {
-        let c = self.cap_ms as f64;
-        if self.kind == "deovr" {
-            c.max(DEOVR_MIN_EXTRAPOLATION_MS)
-        } else {
-            c
         }
     }
 
@@ -98,10 +97,23 @@ impl SourceKey {
     }
 }
 
+/// The clock's extrapolation cap for a source kind. Not part of the key: a
+/// change is applied to the running clock in place, without reconnecting.
+fn extrapolation_cap(kind: &str, s: &ScriptSettings) -> f64 {
+    let c = s.max_extrapolation_ms as f64;
+    if kind == "deovr" {
+        c.max(DEOVR_MIN_EXTRAPOLATION_MS)
+    } else {
+        c
+    }
+}
+
 struct Shared {
     settings: Arc<ScriptSettings>,
     /// Bumped when anything that changes which scripts load changes.
     load_epoch: u64,
+    /// Bumped by discrete jumps (resets) so every driven axis eases.
+    jump_epoch: u64,
     source: Option<(SourceKey, Arc<Mutex<SourceState>>, tauri::async_runtime::JoinHandle<()>)>,
     status: ScriptStatus,
     folders: Vec<FolderReport>,
@@ -113,6 +125,7 @@ fn shared() -> &'static Mutex<Shared> {
         Mutex::new(Shared {
             settings: Arc::new(ScriptSettings::default()),
             load_epoch: 0,
+            jump_epoch: 0,
             source: None,
             status: ScriptStatus::default(),
             folders: Vec::new(),
@@ -193,27 +206,44 @@ pub fn media_display_name(media: &str) -> String {
 // Settings application
 // ---------------------------------------------------------------------------
 
-/// Apply new script settings to the running player (does not persist).
-pub fn apply_settings(new: ScriptSettings) {
+/// Edit the live settings atomically: `edit` runs on a copy under the shared
+/// lock, so two concurrent edits (a held gamepad button and the settings
+/// tab) cannot lose each other's change. `edit` returns whether the change
+/// is a discrete jump that should ease. Does not persist.
+pub fn update_settings<F>(edit: F) -> Result<ScriptSettings, String>
+where
+    F: FnOnce(&mut ScriptSettings) -> Result<bool, String>,
+{
     let mut sh = shared().lock().unwrap();
+    let mut next = (*sh.settings).clone();
+    let jump = edit(&mut next)?;
+    if jump {
+        sh.jump_epoch += 1;
+    }
+    apply_locked(&mut sh, next.clone());
+    Ok(next)
+}
+
+fn apply_locked(sh: &mut Shared, new: ScriptSettings) {
     let old = sh.settings.clone();
     let reload = old.folders != new.folders
         || old.axis_map != new.axis_map
         || old.interpolation != new.interpolation;
     let key = SourceKey::from(&new);
-    sh.settings = Arc::new(new);
     if reload {
         sh.load_epoch += 1;
     }
     let current_key = sh.source.as_ref().map(|(k, _, _)| k.clone());
     if current_key != key {
+        // The player loop sees the source go away and ramps owned axes down
+        // before releasing them; nothing to do with ownership here.
         if let Some((_, _, handle)) = sh.source.take() {
             handle.abort();
         }
-        ownership::set_owned_mask(0);
         if let Some(key) = key {
             log_info!("[script] player source: {} {}:{}", key.kind, key.host, key.port);
-            let state = Arc::new(Mutex::new(SourceState::new(now_ms(), key.cap())));
+            let cap = extrapolation_cap(&key.kind, &new);
+            let state = Arc::new(Mutex::new(SourceState::new(now_ms(), cap)));
             let st = state.clone();
             let k = key.clone();
             let handle = tauri::async_runtime::spawn(async move {
@@ -225,7 +255,11 @@ pub fn apply_settings(new: ScriptSettings) {
             });
             sh.source = Some((key, state, handle));
         }
+    } else if let Some((key, state, _)) = &sh.source {
+        let cap = extrapolation_cap(&key.kind, &new);
+        state.lock().unwrap().clock.set_max_extrapolation_ms(cap);
     }
+    sh.settings = Arc::new(new);
 }
 
 fn current_settings() -> Arc<ScriptSettings> {
@@ -250,8 +284,9 @@ fn schedule_persist() {
 
 /// Pure settings edit behind the `script_nudge` command. `target` is
 /// "global" or an axis name; `op` is "up", "down" or "reset"; `scale`
-/// multiplies the step (stick deflection, 1.0 for buttons).
-pub fn nudge_settings(s: &mut ScriptSettings, target: &str, field: &str, op: &str, scale: f64) -> Result<(), String> {
+/// multiplies the step (stick deflection, 1.0 for buttons). Returns whether
+/// the edit is a discrete jump (a reset) that the output should ease over.
+pub fn nudge_settings(s: &mut ScriptSettings, target: &str, field: &str, op: &str, scale: f64) -> Result<bool, String> {
     let dir = match op {
         "up" => 1.0,
         "down" => -1.0,
@@ -280,7 +315,7 @@ pub fn nudge_settings(s: &mut ScriptSettings, target: &str, field: &str, op: &st
         }
         _ => return Err(format!("unknown field {field}")),
     }
-    Ok(())
+    Ok(op == "reset")
 }
 
 fn round_ms(v: f64) -> f64 {
@@ -299,24 +334,29 @@ struct Loaded {
 
 fn load_for_media(settings: &ScriptSettings, media: &str) -> Loaded {
     let library = library::scan(&settings.folders);
-    let name = media_display_name(media);
+    let resolved = library.resolve(&media_display_name(media));
     let mut drivers = BTreeMap::new();
     let mut errors = Vec::new();
-    for (path, suffix) in library.resolve(&name) {
-        let sfx = suffix.unwrap_or_default();
-        let Some(axis) = settings
-            .axis_map
-            .iter()
-            .find(|e| e.suffix.trim().eq_ignore_ascii_case(&sfx))
-            .map(|e| e.axis.trim().to_uppercase())
-        else {
-            continue;
-        };
+    let mut tried: Vec<String> = Vec::new();
+    // Axis-map rows in order: the upper row wins an axis.
+    for row in &settings.axis_map {
+        let axis = row.axis.trim().to_uppercase();
         if ownership::axis_index(&axis).is_none() || drivers.contains_key(&axis) {
             continue;
         }
-        let file = naming::basename(&path).to_string();
-        let text = match std::fs::read_to_string(&path) {
+        let want = row.suffix.trim().to_lowercase();
+        let Some((path, _)) = resolved
+            .iter()
+            .find(|(_, sfx)| sfx.as_deref().unwrap_or("") == want)
+        else {
+            continue;
+        };
+        if tried.contains(path) {
+            continue;
+        }
+        tried.push(path.clone());
+        let file = naming::basename(path).to_string();
+        let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
                 errors.push(format!("{file}: {e}"));
@@ -342,75 +382,90 @@ fn load_for_media(settings: &ScriptSettings, media: &str) -> Loaded {
 
 pub async fn init() {
     let s = crate::settings::get_settings().await.scripts;
-    apply_settings(s);
+    let _ = update_settings(|cur| {
+        *cur = s;
+        Ok(false)
+    });
     tauri::async_runtime::spawn(run_player_loop());
+}
+
+/// One tick's view of the source.
+#[derive(Debug, Clone)]
+struct SourceView {
+    link: LinkState,
+    detail: Option<String>,
+    media: Option<String>,
+    media_epoch: u64,
+    seek_epoch: u64,
+    playing: bool,
+    position_ms: f64,
+    duration_ms: Option<f64>,
+    rate: f64,
+    fresh: bool,
 }
 
 async fn run_player_loop() {
     let mut interval = tokio::time::interval(TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut drivers: BTreeMap<String, AxisDriver> = BTreeMap::new();
+    let mut core = PlayerCore::default();
     let mut load_errors: Vec<String> = Vec::new();
     let mut scripts_found = 0usize;
     let mut loaded_key: Option<(u64, u64, Option<String>)> = None; // (load_epoch, media_epoch, media)
-    let mut seen_seek_epoch = 0u64;
     let mut last_status_ms = f64::MIN;
     let mut last_status: Option<ScriptStatus> = None;
+    let mut last_mask = 0u8;
 
     loop {
         interval.tick().await;
         let now = now_ms();
-        let (settings, load_epoch, source) = {
+        let (settings, load_epoch, jump_epoch, source) = {
             let sh = shared().lock().unwrap();
             (
                 sh.settings.clone(),
                 sh.load_epoch,
+                sh.jump_epoch,
                 sh.source.as_ref().map(|(k, s, _)| (k.clone(), s.clone())),
             )
         };
 
-        // Snapshot the source.
-        let snap = source.as_ref().map(|(key, st)| {
+        let view = source.as_ref().map(|(key, st)| {
             let s = st.lock().unwrap();
-            let age = s.clock.report_age_ms(now);
-            (
-                key.clone(),
-                s.link,
-                s.detail.clone(),
-                s.media.clone(),
-                s.media_epoch,
-                s.seek_epoch,
-                s.clock.playing(),
-                s.clock.position_ms(now),
-                s.clock.duration_ms(),
-                s.clock.rate(),
-                age,
-            )
+            SourceView {
+                link: s.link,
+                detail: s.detail.clone(),
+                media: s.media.clone(),
+                media_epoch: s.media_epoch,
+                seek_epoch: s.seek_epoch,
+                playing: s.clock.playing(),
+                position_ms: s.clock.position_ms(now),
+                duration_ms: s.clock.duration_ms(),
+                rate: s.clock.rate(),
+                fresh: s.clock.report_age_ms(now).is_some_and(|a| a <= key.stale_ms()),
+            }
         });
+        let media = view.as_ref().and_then(|v| v.media.clone());
 
-        let media = snap.as_ref().and_then(|s| s.3.clone());
-        let media_epoch = snap.as_ref().map(|s| s.4).unwrap_or(0);
-
-        // (Re)load scripts on media or settings change.
-        let want = (load_epoch, media_epoch, media.clone());
+        // (Re)load scripts on media or settings change. Axes that lose their
+        // driver are ramped down by the core on the next tick.
+        let want = (load_epoch, view.as_ref().map(|v| v.media_epoch).unwrap_or(0), media.clone());
         if loaded_key.as_ref() != Some(&want) {
-            drivers.clear();
+            let mut drivers = BTreeMap::new();
             load_errors.clear();
-            ownership::set_owned_mask(0);
             if let Some(m) = media.clone() {
                 let s = settings.clone();
                 match tokio::task::spawn_blocking(move || load_for_media(&s, &m)).await {
                     Ok(l) => {
                         scripts_found = l.library.files.len();
                         shared().lock().unwrap().folders = l.library.folders.clone();
+                        let name = media_display_name(media.as_deref().unwrap_or(""));
                         if l.drivers.is_empty() {
-                            log_info!("[script] no script for {}", media_display_name(media.as_deref().unwrap_or("")));
+                            log_info!("[script] no script for {}", name);
                         } else {
                             log_info!(
                                 "[script] loaded {} for {}",
                                 l.drivers.iter().map(|(a, d)| format!("{a}={}", d.script_name)).collect::<Vec<_>>().join(", "),
-                                media_display_name(media.as_deref().unwrap_or(""))
+                                name
                             );
                         }
                         drivers = l.drivers;
@@ -419,66 +474,67 @@ async fn run_player_loop() {
                     Err(e) => load_errors = vec![format!("script load failed: {e}")],
                 }
             }
+            core.replace_drivers(drivers, view.as_ref().map(|v| v.seek_epoch).unwrap_or(0));
             loaded_key = Some(want);
-            if let Some(s) = &snap {
-                seen_seek_epoch = s.5;
-            }
         }
 
-        // Decide whether to drive.
-        let (live, playing, position, seeked) = match &snap {
-            Some((key, link, _, Some(_), _, seek_epoch, playing, pos, _, _, age)) => {
-                let fresh = age.is_some_and(|a| a <= key.stale_ms());
-                let seeked = *seek_epoch != seen_seek_epoch;
-                seen_seek_epoch = *seek_epoch;
-                (*link == LinkState::Connected && fresh, *playing, *pos, seeked)
-            }
-            _ => (false, false, 0.0, false),
+        let live = view
+            .as_ref()
+            .is_some_and(|v| v.link == LinkState::Connected && v.fresh && v.media.is_some());
+        let snap = match &view {
+            Some(v) => Snapshot { live, playing: v.playing, position_ms: v.position_ms, seek_epoch: v.seek_epoch },
+            None => Snapshot { live: false, ..Default::default() },
         };
 
-        let mut writes: Vec<(String, f64)> = Vec::new();
-        let mut owned_mask = 0u8;
-        if live {
-            for (axis, driver) in drivers.iter_mut() {
-                owned_mask |= ownership::mask_for([axis.as_str()]);
-                let ax = axis_settings(&settings, axis);
-                let inp = TickInput {
-                    now_ms: now,
-                    position_ms: position,
-                    playing,
-                    seeked,
-                    global_offset_ms: settings.global_offset_ms,
-                    axis_offset_ms: ax.offset_ms,
-                    ease_ms: settings.seek_ease_ms as f64,
-                };
-                if let Some(v) = driver.step(&inp) {
-                    writes.push((axis.clone(), v));
+        let out = if core.is_idle() {
+            Default::default()
+        } else {
+            let state = crate::processing::get_processing_state().await;
+            let held: BTreeMap<String, f64> = {
+                let guard = state.read().await;
+                ownership::AXES
+                    .iter()
+                    .filter_map(|a| guard.input_bus.value(a).map(|v| (a.to_string(), v)))
+                    .collect()
+            };
+            let input = CoreInput {
+                now_ms: now,
+                snap,
+                global_offset_ms: settings.global_offset_ms,
+                axis_offsets_ms: ownership::AXES
+                    .iter()
+                    .map(|a| (a.to_string(), axis_settings(&settings, a).offset_ms))
+                    .collect(),
+                ease_ms: settings.seek_ease_ms as f64,
+                held,
+                jump_epoch,
+            };
+            let out = core.tick(&input);
+            if !out.writes.is_empty() {
+                let received_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let mut guard = state.write().await;
+                for (axis, value) in &out.writes {
+                    guard.process_command(&crate::processing::TCodeCommand {
+                        axis: axis.clone(),
+                        value: *value,
+                        interval_ms: None,
+                        received_at,
+                    });
                 }
             }
-        }
-        ownership::set_owned_mask(owned_mask);
-
-        if !writes.is_empty() {
-            let received_at = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let state = crate::processing::get_processing_state().await;
-            let mut guard = state.write().await;
-            for (axis, value) in &writes {
-                guard.process_command(&crate::processing::TCodeCommand {
-                    axis: axis.clone(),
-                    value: *value,
-                    interval_ms: None,
-                    received_at,
-                });
-            }
+            out
+        };
+        if out.owned_mask != last_mask {
+            ownership::set_owned_mask(out.owned_mask);
+            last_mask = out.owned_mask;
         }
 
-        // Status.
         if now - last_status_ms >= STATUS_EVERY_MS {
             last_status_ms = now;
-            let status = build_status(&settings, &snap, live, &drivers, owned_mask, &load_errors, scripts_found);
+            let status = build_status(&settings, view.as_ref(), live, &core, out.owned_mask, &load_errors, scripts_found);
             shared().lock().unwrap().status = status.clone();
             if last_status.as_ref() != Some(&status) {
                 if let Some(h) = get_app_handle() {
@@ -490,12 +546,11 @@ async fn run_player_loop() {
     }
 }
 
-#[allow(clippy::type_complexity)]
 fn build_status(
     settings: &ScriptSettings,
-    snap: &Option<(SourceKey, LinkState, Option<String>, Option<String>, u64, u64, bool, f64, Option<f64>, f64, Option<f64>)>,
+    view: Option<&SourceView>,
     live: bool,
-    drivers: &BTreeMap<String, AxisDriver>,
+    core: &PlayerCore,
     owned_mask: u8,
     load_errors: &[String],
     scripts_found: usize,
@@ -504,7 +559,7 @@ fn build_status(
         .iter()
         .map(|a| {
             let ax = axis_settings(settings, a);
-            let d = drivers.get(*a);
+            let d = core.drivers.get(*a);
             AxisStatus {
                 axis: a.to_string(),
                 script: d.map(|d| d.script_name.clone()),
@@ -524,15 +579,15 @@ fn build_status(
         scripts_found,
         ..Default::default()
     };
-    if let Some((_, link, detail, media, _, _, playing, pos, dur, rate, _)) = snap {
-        st.link = *link;
-        st.link_detail = detail.clone();
-        st.media = media.as_deref().map(media_display_name);
-        st.playing = *playing && live;
-        st.position_ms = media.as_ref().map(|_| (pos / 100.0).round() * 100.0);
-        st.duration_ms = *dur;
-        st.rate = *rate;
-        st.stale = media.is_some() && !live;
+    if let Some(v) = view {
+        st.link = v.link;
+        st.link_detail = v.detail.clone();
+        st.media = v.media.as_deref().map(media_display_name);
+        st.playing = v.playing && live;
+        st.position_ms = v.media.as_ref().map(|_| (v.position_ms / 100.0).round() * 100.0);
+        st.duration_ms = v.duration_ms;
+        st.rate = v.rate;
+        st.stale = v.media.is_some() && !live;
     }
     st
 }
@@ -548,9 +603,12 @@ pub async fn script_get_settings() -> Result<ScriptSettings, String> {
 
 #[tauri::command]
 pub async fn script_save_settings(settings: ScriptSettings) -> Result<ScriptSettings, String> {
-    crate::settings::update_scripts(settings.clone()).await?;
-    apply_settings(settings.clone());
-    Ok(settings)
+    let applied = update_settings(move |cur| {
+        *cur = settings;
+        Ok(false)
+    })?;
+    crate::settings::update_scripts(applied.clone()).await?;
+    Ok(applied)
 }
 
 #[tauri::command]
@@ -560,9 +618,7 @@ pub async fn script_get_status() -> Result<ScriptStatus, String> {
 
 #[tauri::command]
 pub async fn script_nudge(target: String, field: String, op: String, scale: Option<f64>) -> Result<ScriptSettings, String> {
-    let mut s = (*current_settings()).clone();
-    nudge_settings(&mut s, &target, &field, &op, scale.unwrap_or(1.0))?;
-    apply_settings(s.clone());
+    let s = update_settings(|cur| nudge_settings(cur, &target, &field, &op, scale.unwrap_or(1.0)))?;
     schedule_persist();
     Ok(s)
 }
@@ -601,13 +657,13 @@ mod tests {
     #[test]
     fn nudge_steps_offsets_and_resets() {
         let mut s = ScriptSettings::default();
-        nudge_settings(&mut s, "global", "offset", "up", 1.0).unwrap();
+        assert_eq!(nudge_settings(&mut s, "global", "offset", "up", 1.0), Ok(false));
         nudge_settings(&mut s, "global", "offset", "up", 0.5).unwrap();
         assert_eq!(s.global_offset_ms, 15.0);
         nudge_settings(&mut s, "R2", "offset", "down", 1.0).unwrap();
         assert_eq!(s.axes["R2"].offset_ms, -10.0);
         assert_eq!(s.axes.get("L0"), None, "other axes untouched");
-        nudge_settings(&mut s, "r2", "offset", "reset", 1.0).unwrap();
+        assert_eq!(nudge_settings(&mut s, "r2", "offset", "reset", 1.0), Ok(true), "a reset is a jump");
         assert_eq!(s.axes["R2"].offset_ms, 0.0);
         assert!(nudge_settings(&mut s, "Z9", "offset", "up", 1.0).is_err());
         assert!(nudge_settings(&mut s, "global", "offset", "sideways", 1.0).is_err());
@@ -615,25 +671,64 @@ mod tests {
 
     #[test]
     fn deovr_cap_has_a_floor_and_vlc_uses_the_setting() {
-        let mut s = ScriptSettings { player: "deovr".into(), ..Default::default() };
-        assert_eq!(SourceKey::from(&s).unwrap().cap(), DEOVR_MIN_EXTRAPOLATION_MS);
-        s.player = "vlc".into();
-        assert_eq!(SourceKey::from(&s).unwrap().cap(), 500.0);
-        s.player = "off".into();
-        assert!(SourceKey::from(&s).is_none());
+        let s = ScriptSettings::default();
+        assert_eq!(extrapolation_cap("deovr", &s), DEOVR_MIN_EXTRAPOLATION_MS);
+        assert_eq!(extrapolation_cap("vlc", &s), 500.0);
+        let off = ScriptSettings { player: "off".into(), ..Default::default() };
+        assert!(SourceKey::from(&off).is_none());
+    }
+
+    #[test]
+    fn the_cap_is_not_part_of_the_connection_key() {
+        let a = ScriptSettings { player: "vlc".into(), ..Default::default() };
+        let b = ScriptSettings { max_extrapolation_ms: 900, ..a.clone() };
+        assert_eq!(SourceKey::from(&a), SourceKey::from(&b), "changing the cap must not reconnect");
+    }
+
+    /// Concurrent edits through `update_settings` must not lose updates.
+    #[test]
+    fn concurrent_nudges_are_not_lost() {
+        let _ = update_settings(|s| {
+            *s = ScriptSettings::default();
+            Ok(false)
+        });
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..25 {
+                        update_settings(|s| nudge_settings(s, "L1", "offset", "up", 1.0)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(current_settings().axes["L1"].offset_ms, 8.0 * 25.0 * 10.0);
+    }
+
+    fn write_scripts(dir: &std::path::Path, names: &[&str]) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let body = r#"{"actions":[{"at":0,"pos":0},{"at":1000,"pos":100}]}"#;
+        for n in names {
+            let text = if n.contains("twist") { "garbage" } else { body };
+            std::fs::write(dir.join(n), text).unwrap();
+        }
     }
 
     #[test]
     fn loads_scripts_through_the_axis_map() {
         let root = std::env::temp_dir().join(format!("cs-load-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let body = r#"{"actions":[{"at":0,"pos":0},{"at":1000,"pos":100}]}"#;
-        std::fs::write(root.join("CH-Hyper-Bounce.funscript"), body).unwrap();
-        std::fs::write(root.join("CH-Hyper-Bounce.pitch.funscript"), body).unwrap();
-        std::fs::write(root.join("CH-Hyper-Bounce.stroke.funscript"), body).unwrap();
-        std::fs::write(root.join("CH-Hyper-Bounce.wobble.funscript"), body).unwrap();
-        std::fs::write(root.join("CH-Hyper-Bounce.twist.funscript"), "garbage").unwrap();
+        write_scripts(
+            &root,
+            &[
+                "CH-Hyper-Bounce.funscript",
+                "CH-Hyper-Bounce.pitch.funscript",
+                "CH-Hyper-Bounce.wobble.funscript",
+                "CH-Hyper-Bounce.twist.funscript",
+            ],
+        );
         let s = ScriptSettings { folders: vec![root.to_string_lossy().to_string()], ..Default::default() };
         let l = load_for_media(&s, "file:///E:/videos/CH-Hyper-Bounce.mp4");
         let got: Vec<(String, String)> = l.drivers.iter().map(|(a, d)| (a.clone(), d.script_name.clone())).collect();
@@ -643,9 +738,24 @@ mod tests {
                 ("L0".to_string(), "CH-Hyper-Bounce.funscript".to_string()),
                 ("R2".to_string(), "CH-Hyper-Bounce.pitch.funscript".to_string()),
             ],
-            "bare beats .stroke for L0; unmapped .wobble is ignored"
+            "unmapped .wobble is ignored"
         );
         assert_eq!(l.errors.len(), 1, "the broken twist file is reported: {:?}", l.errors);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// "The upper row wins": with a capitalised `.Stroke` file, filename sort
+    /// puts it before the bare file, so only map-row order can pick right.
+    #[test]
+    fn the_upper_axis_map_row_wins_regardless_of_filename_order() {
+        let root = std::env::temp_dir().join(format!("cs-rows-test-{}", std::process::id()));
+        write_scripts(&root, &["X.Stroke.funscript", "X.funscript"]);
+        let mut s = ScriptSettings { folders: vec![root.to_string_lossy().to_string()], ..Default::default() };
+        let l = load_for_media(&s, "X.mp4");
+        assert_eq!(l.drivers["L0"].script_name, "X.funscript", "bare row is above stroke");
+        s.axis_map.swap(0, 1);
+        let l = load_for_media(&s, "X.mp4");
+        assert_eq!(l.drivers["L0"].script_name, "X.Stroke.funscript", "now stroke is above");
         let _ = std::fs::remove_dir_all(&root);
     }
 

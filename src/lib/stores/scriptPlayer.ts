@@ -80,13 +80,24 @@ export const scriptStatus = writable<ScriptStatus | null>(null);
 export const scriptSettings = writable<ScriptSettings | null>(null);
 
 let unlisten: UnlistenFn | null = null;
+let starting = false;
+let stopped = false;
 
 export async function startScriptPlayerSync(): Promise<void> {
-  if (unlisten) return;
+  if (unlisten || starting) return;
+  starting = true;
+  stopped = false;
   try {
-    unlisten = await listen<ScriptStatus>('script-player-status', (event) => {
+    const u = await listen<ScriptStatus>('script-player-status', (event) => {
       scriptStatus.set(event.payload);
     });
+    // stop() may have run while `listen` was pending (HMR / fast unmount):
+    // unlisten right away instead of leaking a listener.
+    if (stopped) {
+      u();
+      return;
+    }
+    unlisten = u;
     const [status, settings] = await Promise.all([
       invoke<ScriptStatus>('script_get_status'),
       invoke<ScriptSettings>('script_get_settings')
@@ -95,10 +106,13 @@ export async function startScriptPlayerSync(): Promise<void> {
     scriptSettings.set(settings);
   } catch (e) {
     console.error('[scriptPlayer] sync failed:', e);
+  } finally {
+    starting = false;
   }
 }
 
 export function stopScriptPlayerSync(): void {
+  stopped = true;
   unlisten?.();
   unlisten = null;
 }

@@ -140,7 +140,7 @@
       <h3 class="text-sm font-medium">Media player</h3>
       <p class="text-muted-foreground">
         Coyote Socket follows this player's position and plays the matching funscripts itself, so MultiFunPlayer
-        does not need to run. Axes with a script override WebSocket T-Code while the video plays.
+        does not need to run. Axes with a script override WebSocket T-Code while that video is loaded, paused or not.
       </p>
       <div class="flex items-center justify-between gap-2">
         <label for="script-player" class="text-xs">Player</label>
@@ -269,7 +269,7 @@
     <section class="space-y-2 pt-3 border-t border-border">
       <h3 class="text-sm font-medium">Behavior</h3>
       <div class="grid grid-cols-[1fr_6rem] items-center gap-2">
-        <label for="seek-ease">Ease-in after a seek or start (ms, 0 = off)</label>
+        <label for="seek-ease">Ease time for seeks, starts, resets and release (ms, 0 = off)</label>
         <input id="seek-ease" type="number" step="50" class={inputCls} value={settings.seekEaseMs}
           onchange={(e) => commit({ seekEaseMs: Math.round(num(e, 500, 0, 5000)) })} />
         <label for="max-extrap">Keep running after the last player update (ms)</label>
@@ -295,8 +295,10 @@
         {/each}
       </div>
       <p class="text-muted-foreground">
-        While paused nothing is sent; after a second the "no input" behavior from General applies, as it did with
-        MultiFunPlayer. If the player stops answering, script control is released after 2 s (VLC) or 3 s (DeoVR).
+        While a video with scripts is loaded, the script player owns those axes and WebSocket T-Code for them is
+        ignored, including while paused. Paused, nothing new is sent and the device holds its current level. When the
+        video stops, the player closes or stops answering (2 s for VLC, 3 s for DeoVR), or the player is switched off,
+        each axis is ramped down to 0 over the ease time and then handed back.
       </p>
     </section>
 

@@ -31,6 +31,9 @@ pub const MAX_FRAME_BYTES: i32 = 1024 * 1024;
 const KEEPALIVE: Duration = Duration::from_millis(1000);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
+/// No frame at all (not even a keepalive) for this long and the connection
+/// is treated as half-open and redialled.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Fraction of elapsed wall time position must cover to count as advancing.
 const ADVANCE_FRACTION: f64 = 0.1;
 
@@ -160,11 +163,32 @@ pub async fn run(host: String, port: u16, state: Arc<Mutex<SourceState>>) {
     }
 }
 
+/// Aborts the wrapped task when dropped. The keepalive task owns the socket's
+/// write half; without this, aborting the connection task (settings change,
+/// player switched off) would leave the keepalive running and the socket
+/// open for ever, occupying DeoVR's single remote-client slot.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn serve(stream: TcpStream, state: &Arc<Mutex<SourceState>>) -> String {
-    let (mut reader, mut writer) = stream.into_split();
+    let (reader, writer) = stream.into_split();
+    serve_halves(reader, writer, state).await
+}
+
+async fn serve_halves<R, W>(mut reader: R, mut writer: W, state: &Arc<Mutex<SourceState>>) -> String
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     // `read_frame` is not cancel-safe mid-frame, so the keepalive runs in its
-    // own task rather than in a select! against the reader.
-    let keepalive = tokio::spawn(async move {
+    // own task rather than in a select! against the reader. The guard ties
+    // its lifetime to this future.
+    let _keepalive = AbortOnDrop(tokio::spawn(async move {
         let mut tick = tokio::time::interval(KEEPALIVE);
         loop {
             tick.tick().await;
@@ -172,10 +196,16 @@ async fn serve(stream: TcpStream, state: &Arc<Mutex<SourceState>>) -> String {
                 return;
             }
         }
-    });
+    }));
     let mut interp = Interpreter::default();
-    let result = loop {
-        match read_frame(&mut reader).await {
+    loop {
+        // A timeout drops a half-read frame, but the connection is abandoned
+        // right after, so the stream is never read out of sync.
+        let frame = match tokio::time::timeout(READ_TIMEOUT, read_frame(&mut reader)).await {
+            Err(_) => break "DeoVR went silent for 5 s; reconnecting".to_string(),
+            Ok(f) => f,
+        };
+        match frame {
             Ok(Frame::Heartbeat) => {}
             Ok(Frame::Json(json)) => {
                 let Some(packet) = parse_packet(&json) else { continue };
@@ -189,9 +219,7 @@ async fn serve(stream: TcpStream, state: &Arc<Mutex<SourceState>>) -> String {
             }
             Err(e) => break format!("DeoVR connection ended: {e}"),
         }
-    };
-    keepalive.abort();
-    result
+    }
 }
 
 /// One-shot check for the settings "Test" button: connect and wait up to 3 s
@@ -258,6 +286,23 @@ mod tests {
         let mut out = Vec::new();
         write_heartbeat(&mut out).await.unwrap();
         assert_eq!(out, vec![0, 0, 0, 0]);
+    }
+
+    /// Dropping the connection future (what aborting the source task does)
+    /// must stop the keepalive and release the write half, so the peer sees
+    /// the socket close.
+    #[tokio::test]
+    async fn dropping_serve_closes_the_write_half() {
+        let (client, mut peer) = tokio::io::duplex(64);
+        let (r, w) = tokio::io::split(client);
+        let state = Arc::new(Mutex::new(SourceState::new(0.0, 500.0)));
+        let fut = serve_halves(r, w, &state);
+        // Run it briefly, then drop it.
+        let _ = tokio::time::timeout(Duration::from_millis(50), fut).await;
+        let mut buf = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(3), peer.read_to_end(&mut buf)).await;
+        assert!(closed.is_ok(), "peer never saw EOF: the keepalive kept the write half alive");
+        assert_eq!(&buf[..4], &[0, 0, 0, 0], "it did send a keepalive first");
     }
 
     fn pkt(path: &str, t: f64) -> Packet {
