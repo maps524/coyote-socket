@@ -7,6 +7,7 @@
     scriptStatus,
     saveScriptSettings,
     SCRIPT_AXES,
+    DEFAULT_AXIS_SETTINGS,
     type ScriptSettings,
     type FolderReport,
     type ScriptAxisSettings
@@ -104,12 +105,12 @@
   }
 
   function axisSettings(axis: string): ScriptAxisSettings {
-    return settings?.axes[axis] ?? { offsetMs: 0, offsetStepMs: 10 };
+    return { ...DEFAULT_AXIS_SETTINGS, ...(settings?.axes[axis] ?? {}) };
   }
 
-  async function setAxisStep(axis: string, offsetStepMs: number) {
+  async function setAxisField(axis: string, patch: Partial<ScriptAxisSettings>) {
     if (!settings) return;
-    await commit({ axes: { ...settings.axes, [axis]: { ...axisSettings(axis), offsetStepMs } } });
+    await commit({ axes: { ...settings.axes, [axis]: { ...axisSettings(axis), ...patch } } });
   }
 
   async function updateMapRow(i: number, patch: Partial<{ suffix: string; axis: string }>) {
@@ -285,15 +286,42 @@
         <input id="global-step" type="number" step="5" class={inputCls} value={settings.globalOffsetStepMs}
           onchange={(e) => commit({ globalOffsetStepMs: num(e, 10, 1, 1000) })} />
       </div>
-      <div class="grid grid-cols-6 gap-2 pt-1">
+      <div class="grid grid-cols-[auto_repeat(6,minmax(0,1fr))] items-center gap-x-2 gap-y-1 pt-1">
+        <span></span>
         {#each SCRIPT_AXES as axis (axis)}
-          <label class="flex flex-col gap-1">
-            <span class="text-muted-foreground">{axis} step (ms)</span>
-            <input type="number" step="5" class={inputCls} value={axisSettings(axis).offsetStepMs}
-              onchange={(e) => setAxisStep(axis, num(e, 10, 1, 1000))} />
-          </label>
+          <span class="text-center font-mono text-muted-foreground">{axis}</span>
+        {/each}
+        <span class="text-muted-foreground">Offset step (ms)</span>
+        {#each SCRIPT_AXES as axis (axis)}
+          <input type="number" step="5" class={inputCls} aria-label="{axis} offset step" value={axisSettings(axis).offsetStepMs}
+            onchange={(e) => setAxisField(axis, { offsetStepMs: num(e, 10, 1, 1000) })} />
+        {/each}
+        <span class="text-muted-foreground">Blend step (%)</span>
+        {#each SCRIPT_AXES as axis (axis)}
+          <input type="number" step="1" class={inputCls} aria-label="{axis} blend step" value={Math.round(axisSettings(axis).blendStep * 100)}
+            onchange={(e) => setAxisField(axis, { blendStep: num(e, 2, 1, 50) / 100 })} />
+        {/each}
+        <span class="text-muted-foreground">Speed step (Hz)</span>
+        {#each SCRIPT_AXES as axis (axis)}
+          <input type="number" step="0.05" class={inputCls} aria-label="{axis} speed step" value={axisSettings(axis).speedStepHz}
+            onchange={(e) => setAxisField(axis, { speedStepHz: num(e, 0.25, 0.01, 5) })} />
         {/each}
       </div>
+      <label class="flex items-center gap-2 pt-1">
+        <input type="checkbox" checked={settings.patternsWhilePaused}
+          onchange={(e) => commit({ patternsWhilePaused: (e.currentTarget as HTMLInputElement).checked })} />
+        <span>Keep patterns running while the video is paused</span>
+      </label>
+      <label class="flex items-center gap-2">
+        <input type="checkbox" checked={settings.patternsWithoutScript}
+          onchange={(e) => commit({ patternsWithoutScript: (e.currentTarget as HTMLInputElement).checked })} />
+        <span>Run patterns on videos with no matching script</span>
+      </label>
+      <p class="text-muted-foreground">
+        Patterns (sine, triangle, saw, square) are set per axis in the Now playing strip or with gamepad actions.
+        Blend 0% is the script alone; 100% is the pattern alone. On an axis without a script the blend is the
+        pattern's strength; such axes only run when the video has at least one script, unless the option above is on.
+      </p>
       <p class="text-muted-foreground">
         While a video with scripts is loaded, the script player owns those axes and WebSocket T-Code for them is
         ignored, including while paused. Paused, nothing new is sent and the device holds its current level. When the
