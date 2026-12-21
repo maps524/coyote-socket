@@ -524,6 +524,85 @@ impl Default for GeneralSettings {
     }
 }
 
+/// Script player settings (`scripts` section). Every field defaults, so
+/// settings files from before the script player load unchanged.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ScriptSettings {
+    /// Folders searched (recursively) for `.funscript` files, in priority order.
+    pub folders: Vec<String>,
+    /// Active media player: "off", "vlc" or "deovr".
+    pub player: String,
+    pub vlc_host: String,
+    pub vlc_port: u16,
+    pub vlc_password: String,
+    pub deovr_host: String,
+    pub deovr_port: u16,
+    /// Script file suffix -> T-Code axis. `""` is the bare `name.funscript`.
+    /// Earlier entries win when two map to the same axis.
+    pub axis_map: Vec<ScriptAxisMapEntry>,
+    /// Global timing offset in ms. The script is sampled at
+    /// `position - global_offset_ms - axis offset`, so a positive offset
+    /// plays the script later.
+    pub global_offset_ms: f64,
+    pub global_offset_step_ms: f64,
+    /// Per-axis settings keyed by axis name (L0..R2).
+    pub axes: std::collections::BTreeMap<String, ScriptAxisSettings>,
+    /// Ease-in after a seek or (re)start, ms. 0 disables.
+    pub seek_ease_ms: u32,
+    /// How far the clock may run past the last player report, media ms.
+    pub max_extrapolation_ms: u32,
+    pub interpolation: crate::script::sampler::Interpolation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptAxisMapEntry {
+    pub suffix: String,
+    pub axis: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ScriptAxisSettings {
+    pub offset_ms: f64,
+    pub offset_step_ms: f64,
+}
+
+impl Default for ScriptAxisSettings {
+    fn default() -> Self {
+        Self { offset_ms: 0.0, offset_step_ms: 10.0 }
+    }
+}
+
+pub fn default_script_axis_map() -> Vec<ScriptAxisMapEntry> {
+    [("", "L0"), ("stroke", "L0"), ("surge", "L1"), ("sway", "L2"), ("twist", "R0"), ("roll", "R1"), ("pitch", "R2")]
+        .iter()
+        .map(|(s, a)| ScriptAxisMapEntry { suffix: s.to_string(), axis: a.to_string() })
+        .collect()
+}
+
+impl Default for ScriptSettings {
+    fn default() -> Self {
+        Self {
+            folders: Vec::new(),
+            player: "off".to_string(),
+            vlc_host: "127.0.0.1".to_string(),
+            vlc_port: 8080,
+            vlc_password: String::new(),
+            deovr_host: "127.0.0.1".to_string(),
+            deovr_port: 23554,
+            axis_map: default_script_axis_map(),
+            global_offset_ms: 0.0,
+            global_offset_step_ms: 10.0,
+            axes: std::collections::BTreeMap::new(),
+            seek_ease_ms: 500,
+            max_extrapolation_ms: 500,
+            interpolation: crate::script::sampler::Interpolation::Pchip,
+        }
+    }
+}
+
 /// Complete application settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -537,6 +616,8 @@ pub struct AppSettings {
     pub general: GeneralSettings,
     #[serde(default)]
     pub gamepad_bindings: GamepadBindings,
+    #[serde(default)]
+    pub scripts: ScriptSettings,
 }
 
 impl Default for AppSettings {
@@ -550,6 +631,7 @@ impl Default for AppSettings {
             shortcuts: KeyboardShortcuts::default(),
             general: GeneralSettings::default(),
             gamepad_bindings: GamepadBindings::default(),
+            scripts: ScriptSettings::default(),
         }
     }
 }
@@ -607,6 +689,7 @@ impl LegacyAppSettings {
             shortcuts: self.shortcuts,
             general: self.general,
             gamepad_bindings: GamepadBindings::default(),
+            scripts: ScriptSettings::default(),
         }
     }
 }
@@ -760,6 +843,14 @@ pub async fn update_gamepad_bindings(bindings: GamepadBindings) -> Result<(), St
 pub async fn get_gamepad_bindings() -> GamepadBindings {
     let state = init_settings().await;
     state.read().await.gamepad_bindings.clone()
+}
+
+/// Update just the script player settings
+pub async fn update_scripts(scripts: ScriptSettings) -> Result<(), String> {
+    let state = init_settings().await;
+    let mut settings = state.write().await;
+    settings.scripts = scripts;
+    save_settings_to_disk(&settings)
 }
 
 /// Update just general settings

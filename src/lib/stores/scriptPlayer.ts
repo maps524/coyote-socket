@@ -1,0 +1,148 @@
+/**
+ * Script player state. The backend owns playback, timers and connections
+ * (src-tauri/src/script); this store only mirrors its `script-player-status`
+ * event and its `scripts` settings section.
+ */
+import { writable, get } from 'svelte/store';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { invoke } from '@tauri-apps/api/core';
+
+export const SCRIPT_AXES = ['L0', 'L1', 'L2', 'R0', 'R1', 'R2'] as const;
+export type ScriptAxis = (typeof SCRIPT_AXES)[number];
+
+export type ScriptPlayerKind = 'off' | 'vlc' | 'deovr';
+
+export interface ScriptAxisMapEntry {
+  /** Script suffix; '' is the bare `name.funscript`. */
+  suffix: string;
+  axis: string;
+}
+
+export interface ScriptAxisSettings {
+  offsetMs: number;
+  offsetStepMs: number;
+}
+
+/** Mirrors `ScriptSettings` in src-tauri/src/settings.rs. */
+export interface ScriptSettings {
+  folders: string[];
+  player: ScriptPlayerKind;
+  vlcHost: string;
+  vlcPort: number;
+  vlcPassword: string;
+  deovrHost: string;
+  deovrPort: number;
+  axisMap: ScriptAxisMapEntry[];
+  globalOffsetMs: number;
+  globalOffsetStepMs: number;
+  axes: Record<string, ScriptAxisSettings>;
+  seekEaseMs: number;
+  maxExtrapolationMs: number;
+  interpolation: 'pchip' | 'linear';
+}
+
+export interface ScriptAxisStatus {
+  axis: string;
+  script: string | null;
+  owned: boolean;
+  value: number | null;
+  offsetMs: number;
+  offsetStepMs: number;
+}
+
+export type ScriptLinkState = 'off' | 'connecting' | 'connected' | 'error';
+
+/** Mirrors `ScriptStatus` in src-tauri/src/script/mod.rs. */
+export interface ScriptStatus {
+  player: ScriptPlayerKind;
+  link: ScriptLinkState;
+  linkDetail: string | null;
+  media: string | null;
+  playing: boolean;
+  positionMs: number | null;
+  durationMs: number | null;
+  rate: number;
+  stale: boolean;
+  globalOffsetMs: number;
+  globalOffsetStepMs: number;
+  axes: ScriptAxisStatus[];
+  loadErrors: string[];
+  scriptsFound: number;
+}
+
+export interface FolderReport {
+  path: string;
+  count: number;
+  error: string | null;
+}
+
+export const scriptStatus = writable<ScriptStatus | null>(null);
+export const scriptSettings = writable<ScriptSettings | null>(null);
+
+let unlisten: UnlistenFn | null = null;
+
+export async function startScriptPlayerSync(): Promise<void> {
+  if (unlisten) return;
+  try {
+    unlisten = await listen<ScriptStatus>('script-player-status', (event) => {
+      scriptStatus.set(event.payload);
+    });
+    const [status, settings] = await Promise.all([
+      invoke<ScriptStatus>('script_get_status'),
+      invoke<ScriptSettings>('script_get_settings')
+    ]);
+    scriptStatus.set(status);
+    scriptSettings.set(settings);
+  } catch (e) {
+    console.error('[scriptPlayer] sync failed:', e);
+  }
+}
+
+export function stopScriptPlayerSync(): void {
+  unlisten?.();
+  unlisten = null;
+}
+
+export async function saveScriptSettings(next: ScriptSettings): Promise<void> {
+  const saved = await invoke<ScriptSettings>('script_save_settings', { settings: next });
+  scriptSettings.set(saved);
+}
+
+/**
+ * Step a script setting. `target` is 'global' or an axis; `field` is
+ * 'offset' (patterns add 'blend' and 'speed'); `op` is up/down/reset.
+ * Applied live by the backend and persisted after a short debounce.
+ */
+export async function nudgeScript(
+  target: string,
+  field: string,
+  op: 'up' | 'down' | 'reset',
+  scale = 1
+): Promise<void> {
+  try {
+    const saved = await invoke<ScriptSettings>('script_nudge', { target, field, op, scale });
+    scriptSettings.set(saved);
+  } catch (e) {
+    console.warn('[scriptPlayer] nudge failed:', e);
+  }
+}
+
+export function formatOffset(ms: number): string {
+  const s = ms / 1000;
+  const sign = s > 0 ? '+' : s < 0 ? '-' : '';
+  return `${sign}${Math.abs(s).toFixed(2)}s`;
+}
+
+export function formatClock(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms)) return '--:--';
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = h > 0 ? String(m).padStart(2, '0') : String(m);
+  return `${h > 0 ? `${h}:` : ''}${mm}:${String(s).padStart(2, '0')}`;
+}
+
+export function currentScriptSettings(): ScriptSettings | null {
+  return get(scriptSettings);
+}
