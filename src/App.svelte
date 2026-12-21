@@ -11,7 +11,7 @@
   import InputStatusPill from './lib/components/InputStatusPill.svelte';
   import GamepadStatusPill from './lib/components/GamepadStatusPill.svelte';
   import { startGamepadStatusSync, stopGamepadStatusSync } from '$lib/stores/gamepadStatus';
-  import { startScriptPlayerSync, stopScriptPlayerSync } from '$lib/stores/scriptPlayer';
+  import { startScriptPlayerSync, stopScriptPlayerSync, nudgeScript, SCRIPT_AXES } from '$lib/stores/scriptPlayer';
   import NowPlaying from './lib/components/NowPlaying.svelte';
   import ScriptsTab from './lib/components/settings/ScriptsTab.svelte';
   import OutputStatusPill from './lib/components/OutputStatusPill.svelte';
@@ -201,6 +201,61 @@
 
   function cancelRebind() {
     rebindCapture = null;
+  }
+
+  // Script player actions are parameterized by target (`global` or an axis):
+  // `scriptOffsetUp:R2`, `patternBlendDown:L0`, ... Generated rather than
+  // listed so every axis gets the same set. Hold-repeat and stick magnitude
+  // work as for any other action.
+  const SCRIPT_ACTION_RE = /^(scriptOffset|patternBlend|patternSpeed|patternShape)(Up|Down|Reset):(.+)$/;
+  const SCRIPT_FIELD: Record<string, string> = {
+    scriptOffset: 'offset',
+    patternBlend: 'blend',
+    patternSpeed: 'speed',
+    patternShape: 'pattern'
+  };
+
+  function scriptActionRowsFor(target: string): { action: string; label: string; group: 'script'; target: string }[] {
+    const name = target === 'global' ? 'Global' : target;
+    const rows = [
+      { action: `scriptOffsetUp:${target}`, label: `${name} Offset Later` },
+      { action: `scriptOffsetDown:${target}`, label: `${name} Offset Earlier` },
+      { action: `scriptOffsetReset:${target}`, label: `${name} Offset Reset` }
+    ];
+    if (target !== 'global') {
+      rows.push(
+        { action: `patternBlendUp:${target}`, label: `${name} Pattern Blend Up` },
+        { action: `patternBlendDown:${target}`, label: `${name} Pattern Blend Down` },
+        { action: `patternBlendReset:${target}`, label: `${name} Pattern Blend Reset` },
+        { action: `patternSpeedUp:${target}`, label: `${name} Pattern Speed Up` },
+        { action: `patternSpeedDown:${target}`, label: `${name} Pattern Speed Down` },
+        { action: `patternSpeedReset:${target}`, label: `${name} Pattern Speed Reset` },
+        { action: `patternShapeUp:${target}`, label: `${name} Next Pattern Shape` }
+      );
+    }
+    return rows.map((r) => ({ ...r, group: 'script' as const, target }));
+  }
+
+  let showAllScriptAxes = $state(false);
+
+  /** Axes any channel parameter links to; the binding list shows these by default. */
+  let channelLinkedAxes = $derived.by(() => {
+    const set = new Set<string>();
+    for (const ch of [$channelA, $channelB]) {
+      for (const src of [ch.frequencySource, ch.frequencyBalanceSource, ch.intensityBalanceSource, ch.intensitySource]) {
+        if (src?.type === 'linked' && src.sourceAxis) set.add(src.sourceAxis.toUpperCase());
+      }
+    }
+    return set;
+  });
+
+  let scriptActionRows = $derived([
+    ...scriptActionRowsFor('global'),
+    ...SCRIPT_AXES.filter((a) => showAllScriptAxes || channelLinkedAxes.has(a)).flatMap((a) => scriptActionRowsFor(a))
+  ]);
+
+  function bindingRowsFor(group: string): { action: string; label: string }[] {
+    return group === 'script' ? scriptActionRows : ACTION_ROWS.filter((r) => r.group === group);
   }
 
   function shortcutKeyFor(action: string): string | undefined {
@@ -1058,6 +1113,12 @@
         // `selectPreset:<name>`. Resolve within the current ecosystem.
         if (action.startsWith('selectPreset:')) {
           handlePresetSelect(action.slice('selectPreset:'.length));
+        } else {
+          const sm = SCRIPT_ACTION_RE.exec(action);
+          if (sm) {
+            const op = sm[2] === 'Up' ? 'up' : sm[2] === 'Down' ? 'down' : 'reset';
+            nudgeScript(sm[3], SCRIPT_FIELD[sm[1]], op, m);
+          }
         }
         break;
     }
@@ -2198,13 +2259,19 @@
             />
           </div>
 
-          {#each ['A', 'B', 'global'] as group}
+          {#each ['A', 'B', 'global', 'script'] as group}
             <div class="space-y-1">
               <h4 class="text-sm font-medium {group === 'A' ? 'text-primary' : group === 'B' ? 'text-secondary' : 'text-muted-foreground'}">
-                {group === 'A' ? 'Channel A' : group === 'B' ? 'Channel B' : 'Global'}
+                {group === 'A' ? 'Channel A' : group === 'B' ? 'Channel B' : group === 'script' ? 'Script Player' : 'Global'}
               </h4>
+              {#if group === 'script'}
+                <label class="flex items-center gap-2 text-[10px] text-muted-foreground">
+                  <input type="checkbox" bind:checked={showAllScriptAxes} />
+                  Show every axis (otherwise only axes a channel links to)
+                </label>
+              {/if}
               <div class="space-y-1">
-                {#each ACTION_ROWS.filter(r => r.group === group) as row}
+                {#each bindingRowsFor(group) as row (row.action)}
                   {@const binding = gamepadBindings[row.action]}
                   {@const capture = rebindCapture?.action === row.action && rebindCapture?.source === 'gamepad' ? rebindCapture : null}
                   {@const kbKey = shortcutKeyFor(row.action)}

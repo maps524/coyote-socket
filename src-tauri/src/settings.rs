@@ -553,6 +553,11 @@ pub struct ScriptSettings {
     /// How far the clock may run past the last player report, media ms.
     pub max_extrapolation_ms: u32,
     pub interpolation: crate::script::sampler::Interpolation,
+    /// Keep blended patterns running while the media is paused.
+    pub patterns_while_paused: bool,
+    /// Drive pattern-only axes on videos with no matching script. Off by
+    /// default, so a saved blend does not start a pattern on any video.
+    pub patterns_without_script: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -567,11 +572,26 @@ pub struct ScriptAxisMapEntry {
 pub struct ScriptAxisSettings {
     pub offset_ms: f64,
     pub offset_step_ms: f64,
+    pub pattern: crate::script::pattern::PatternKind,
+    /// Pattern speed in cycles per second.
+    pub pattern_speed_hz: f64,
+    /// 0..1: 0 = script only, 1 = pattern only.
+    pub pattern_blend: f64,
+    pub blend_step: f64,
+    pub speed_step_hz: f64,
 }
 
 impl Default for ScriptAxisSettings {
     fn default() -> Self {
-        Self { offset_ms: 0.0, offset_step_ms: 10.0 }
+        Self {
+            offset_ms: 0.0,
+            offset_step_ms: 10.0,
+            pattern: crate::script::pattern::PatternKind::Sine,
+            pattern_speed_hz: 1.0,
+            pattern_blend: 0.0,
+            blend_step: 0.02,
+            speed_step_hz: 0.25,
+        }
     }
 }
 
@@ -599,6 +619,8 @@ impl Default for ScriptSettings {
             seek_ease_ms: 500,
             max_extrapolation_ms: 500,
             interpolation: crate::script::sampler::Interpolation::Pchip,
+            patterns_while_paused: false,
+            patterns_without_script: false,
         }
     }
 }

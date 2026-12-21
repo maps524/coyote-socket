@@ -28,6 +28,7 @@ pub mod funscript;
 pub mod library;
 pub mod naming;
 pub mod ownership;
+pub mod pattern;
 pub mod player;
 pub mod sampler;
 pub mod source;
@@ -43,7 +44,7 @@ use tauri::Emitter;
 use crate::settings::{ScriptAxisSettings, ScriptSettings};
 use crate::{get_app_handle, log_info, log_warn};
 use library::{FolderReport, Library};
-use player::{AxisDriver, CoreInput, PlayerCore, Snapshot};
+use player::{AxisDriver, CoreInput, PatternInput, PlayerCore, Snapshot};
 use sampler::Sampler;
 use source::{now_ms, LinkState, SourceState};
 
@@ -150,6 +151,9 @@ pub struct AxisStatus {
     pub value: Option<f64>,
     pub offset_ms: f64,
     pub offset_step_ms: f64,
+    pub pattern: pattern::PatternKind,
+    pub pattern_speed_hz: f64,
+    pub pattern_blend: f64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -285,7 +289,8 @@ fn schedule_persist() {
 /// Pure settings edit behind the `script_nudge` command. `target` is
 /// "global" or an axis name; `op` is "up", "down" or "reset"; `scale`
 /// multiplies the step (stick deflection, 1.0 for buttons). Returns whether
-/// the edit is a discrete jump (a reset) that the output should ease over.
+/// the edit is a discrete jump (a reset or a shape change) that the output
+/// should ease over; small steps apply instantly.
 pub fn nudge_settings(s: &mut ScriptSettings, target: &str, field: &str, op: &str, scale: f64) -> Result<bool, String> {
     let dir = match op {
         "up" => 1.0,
@@ -302,20 +307,46 @@ pub fn nudge_settings(s: &mut ScriptSettings, target: &str, field: &str, op: &st
                 s.global_offset_ms = round_ms(s.global_offset_ms + dir * s.global_offset_step_ms * scale);
             }
         }
-        (axis, "offset") => {
+        (axis, "offset" | "blend" | "speed" | "pattern") => {
             if ownership::axis_index(axis).is_none() {
                 return Err(format!("unknown axis {axis}"));
             }
             let entry = s.axes.entry(axis.to_uppercase()).or_default();
-            if op == "reset" {
-                entry.offset_ms = 0.0;
-            } else {
-                entry.offset_ms = round_ms(entry.offset_ms + dir * entry.offset_step_ms * scale);
+            match (field, op) {
+                ("offset", "reset") => entry.offset_ms = 0.0,
+                ("offset", _) => {
+                    entry.offset_ms = round_ms(entry.offset_ms + dir * entry.offset_step_ms * scale)
+                }
+                ("blend", "reset") => entry.pattern_blend = 0.0,
+                ("blend", _) => {
+                    entry.pattern_blend =
+                        round_to(entry.pattern_blend + dir * entry.blend_step * scale, 1000.0).clamp(0.0, 1.0)
+                }
+                ("speed", "reset") => entry.pattern_speed_hz = 1.0,
+                ("speed", _) => {
+                    entry.pattern_speed_hz = round_to(entry.pattern_speed_hz + dir * entry.speed_step_hz * scale, 1000.0)
+                        .clamp(0.0, pattern::MAX_SPEED_HZ)
+                }
+                ("pattern", "reset") => entry.pattern = pattern::PatternKind::Sine,
+                ("pattern", _) => entry.pattern = cycle_pattern(entry.pattern, dir),
+                _ => unreachable!(),
             }
         }
         _ => return Err(format!("unknown field {field}")),
     }
-    Ok(op == "reset")
+    Ok(op == "reset" || field == "pattern")
+}
+
+fn round_to(v: f64, per_unit: f64) -> f64 {
+    (v * per_unit).round() / per_unit
+}
+
+fn cycle_pattern(k: pattern::PatternKind, dir: f64) -> pattern::PatternKind {
+    use pattern::PatternKind::*;
+    let all = [Sine, Triangle, Saw, Square];
+    let i = all.iter().position(|x| *x == k).unwrap_or(0) as i32;
+    let step = if dir < 0.0 { -1 } else { 1 };
+    all[(i + step).rem_euclid(all.len() as i32) as usize]
 }
 
 fn round_ms(v: f64) -> f64 {
@@ -464,7 +495,7 @@ async fn run_player_loop() {
                         } else {
                             log_info!(
                                 "[script] loaded {} for {}",
-                                l.drivers.iter().map(|(a, d)| format!("{a}={}", d.script_name)).collect::<Vec<_>>().join(", "),
+                                l.drivers.iter().map(|(a, d)| format!("{a}={}", d.script_name.as_deref().unwrap_or("-"))).collect::<Vec<_>>().join(", "),
                                 name
                             );
                         }
@@ -486,7 +517,9 @@ async fn run_player_loop() {
             None => Snapshot { live: false, ..Default::default() },
         };
 
-        let out = if core.is_idle() {
+        // A blended pattern can need a pattern-only driver before any exist.
+        let wants_patterns = live && settings.axes.values().any(|a| a.pattern_blend > 0.0);
+        let out = if core.is_idle() && !wants_patterns {
             Default::default()
         } else {
             let state = crate::processing::get_processing_state().await;
@@ -508,6 +541,22 @@ async fn run_player_loop() {
                 ease_ms: settings.seek_ease_ms as f64,
                 held,
                 jump_epoch,
+                patterns: ownership::AXES
+                    .iter()
+                    .map(|a| {
+                        let ax = axis_settings(&settings, a);
+                        (
+                            a.to_string(),
+                            PatternInput {
+                                kind: ax.pattern,
+                                speed_hz: ax.pattern_speed_hz,
+                                blend: ax.pattern_blend,
+                                while_paused: settings.patterns_while_paused,
+                            },
+                        )
+                    })
+                    .collect(),
+                patterns_without_script: settings.patterns_without_script,
             };
             let out = core.tick(&input);
             if !out.writes.is_empty() {
@@ -562,11 +611,14 @@ fn build_status(
             let d = core.drivers.get(*a);
             AxisStatus {
                 axis: a.to_string(),
-                script: d.map(|d| d.script_name.clone()),
+                script: d.and_then(|d| d.script_name.clone()),
                 owned: ownership::is_owned_in(owned_mask, a),
                 value: if live { d.and_then(|d| d.last_out()) } else { None },
                 offset_ms: ax.offset_ms,
                 offset_step_ms: ax.offset_step_ms,
+                pattern: ax.pattern,
+                pattern_speed_hz: ax.pattern_speed_hz,
+                pattern_blend: ax.pattern_blend,
             }
         })
         .collect();
@@ -670,6 +722,38 @@ mod tests {
     }
 
     #[test]
+    fn nudge_blend_and_speed_clamp_and_reset() {
+        let mut s = ScriptSettings::default();
+        for _ in 0..3 {
+            assert_eq!(nudge_settings(&mut s, "L0", "blend", "up", 1.0), Ok(false), "small steps are instant");
+        }
+        assert!((s.axes["L0"].pattern_blend - 0.06).abs() < 1e-9);
+        for _ in 0..10 {
+            nudge_settings(&mut s, "L0", "blend", "down", 1.0).unwrap();
+        }
+        assert_eq!(s.axes["L0"].pattern_blend, 0.0, "never below 0");
+        s.axes.get_mut("L0").unwrap().pattern_blend = 0.99;
+        nudge_settings(&mut s, "L0", "blend", "up", 1.0).unwrap();
+        assert_eq!(s.axes["L0"].pattern_blend, 1.0, "never above 1");
+        assert_eq!(nudge_settings(&mut s, "L0", "blend", "reset", 1.0), Ok(true), "reset eases");
+
+        nudge_settings(&mut s, "R2", "speed", "up", 1.0).unwrap();
+        assert_eq!(s.axes["R2"].pattern_speed_hz, 1.25);
+        for _ in 0..10 {
+            nudge_settings(&mut s, "R2", "speed", "down", 1.0).unwrap();
+        }
+        assert_eq!(s.axes["R2"].pattern_speed_hz, 0.0);
+        nudge_settings(&mut s, "R2", "speed", "reset", 1.0).unwrap();
+        assert_eq!(s.axes["R2"].pattern_speed_hz, 1.0);
+
+        assert_eq!(nudge_settings(&mut s, "R2", "pattern", "up", 1.0), Ok(true), "a shape change eases");
+        assert_eq!(s.axes["R2"].pattern, pattern::PatternKind::Triangle);
+        nudge_settings(&mut s, "R2", "pattern", "down", 1.0).unwrap();
+        nudge_settings(&mut s, "R2", "pattern", "down", 1.0).unwrap();
+        assert_eq!(s.axes["R2"].pattern, pattern::PatternKind::Square, "wraps");
+    }
+
+    #[test]
     fn deovr_cap_has_a_floor_and_vlc_uses_the_setting() {
         let s = ScriptSettings::default();
         assert_eq!(extrapolation_cap("deovr", &s), DEOVR_MIN_EXTRAPOLATION_MS);
@@ -731,7 +815,7 @@ mod tests {
         );
         let s = ScriptSettings { folders: vec![root.to_string_lossy().to_string()], ..Default::default() };
         let l = load_for_media(&s, "file:///E:/videos/CH-Hyper-Bounce.mp4");
-        let got: Vec<(String, String)> = l.drivers.iter().map(|(a, d)| (a.clone(), d.script_name.clone())).collect();
+        let got: Vec<(String, String)> = l.drivers.iter().map(|(a, d)| (a.clone(), d.script_name.clone().unwrap_or_default())).collect();
         assert_eq!(
             got,
             vec![
@@ -752,10 +836,10 @@ mod tests {
         write_scripts(&root, &["X.Stroke.funscript", "X.funscript"]);
         let mut s = ScriptSettings { folders: vec![root.to_string_lossy().to_string()], ..Default::default() };
         let l = load_for_media(&s, "X.mp4");
-        assert_eq!(l.drivers["L0"].script_name, "X.funscript", "bare row is above stroke");
+        assert_eq!(l.drivers["L0"].script_name.as_deref(), Some("X.funscript"), "bare row is above stroke");
         s.axis_map.swap(0, 1);
         let l = load_for_media(&s, "X.mp4");
-        assert_eq!(l.drivers["L0"].script_name, "X.Stroke.funscript", "now stroke is above");
+        assert_eq!(l.drivers["L0"].script_name.as_deref(), Some("X.Stroke.funscript"), "now stroke is above");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -18,10 +18,30 @@ export interface ScriptAxisMapEntry {
   axis: string;
 }
 
+export type PatternKind = 'sine' | 'triangle' | 'saw' | 'square';
+export const PATTERN_KINDS: PatternKind[] = ['sine', 'triangle', 'saw', 'square'];
+
 export interface ScriptAxisSettings {
   offsetMs: number;
   offsetStepMs: number;
+  pattern: PatternKind;
+  /** Cycles per second. */
+  patternSpeedHz: number;
+  /** 0 = script only, 1 = pattern only. */
+  patternBlend: number;
+  blendStep: number;
+  speedStepHz: number;
 }
+
+export const DEFAULT_AXIS_SETTINGS: ScriptAxisSettings = {
+  offsetMs: 0,
+  offsetStepMs: 10,
+  pattern: 'sine',
+  patternSpeedHz: 1,
+  patternBlend: 0,
+  blendStep: 0.02,
+  speedStepHz: 0.25
+};
 
 /** Mirrors `ScriptSettings` in src-tauri/src/settings.rs. */
 export interface ScriptSettings {
@@ -39,6 +59,9 @@ export interface ScriptSettings {
   seekEaseMs: number;
   maxExtrapolationMs: number;
   interpolation: 'pchip' | 'linear';
+  patternsWhilePaused: boolean;
+  /** Drive pattern-only axes even when no script matched the video. */
+  patternsWithoutScript: boolean;
 }
 
 export interface ScriptAxisStatus {
@@ -48,6 +71,9 @@ export interface ScriptAxisStatus {
   value: number | null;
   offsetMs: number;
   offsetStepMs: number;
+  pattern: PatternKind;
+  patternSpeedHz: number;
+  patternBlend: number;
 }
 
 export type ScriptLinkState = 'off' | 'connecting' | 'connected' | 'error';
@@ -124,7 +150,8 @@ export async function saveScriptSettings(next: ScriptSettings): Promise<void> {
 
 /**
  * Step a script setting. `target` is 'global' or an axis; `field` is
- * 'offset' (patterns add 'blend' and 'speed'); `op` is up/down/reset.
+ * 'offset', 'blend', 'speed' or 'pattern' (cycles the shape); `op` is
+ * up/down/reset.
  * Applied live by the backend and persisted after a short debounce.
  */
 export async function nudgeScript(
