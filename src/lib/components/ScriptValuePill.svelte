@@ -29,7 +29,6 @@
     setScriptAxis,
     editScriptPreset,
     profileAction,
-    formatSpeed,
     formatOffsetMs,
     PATTERN_KINDS,
     DEFAULT_AXIS_SETTINGS,
@@ -108,7 +107,7 @@
   function fmt(v: number | string): string {
     if (typeof v === 'string') return kind === 'pattern' ? PATTERN_LABEL[v] ?? v : v;
     if (kind === 'blend') return `${Math.round(v * 100)}%`;
-    if (kind === 'speed') return formatSpeed(Math.round(v * 100) / 100);
+    if (kind === 'speed') return `${Math.round(v * 100) / 100}x`;
     return formatOffsetMs(v);
   }
   let stepText = $derived(numeric ? fmt(step).replace(/^[+±]/, '') : '');
