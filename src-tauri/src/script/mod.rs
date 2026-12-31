@@ -52,6 +52,10 @@ use source::{now_ms, LinkState, SourceState};
 
 const TICK: Duration = Duration::from_millis(10);
 const STATUS_EVERY_MS: f64 = 200.0;
+/// The trace graph gets every tick's sample, batched into ~30 events a second.
+const TRACE_EVERY_MS: f64 = 33.0;
+/// Cap on buffered samples if emitting stalls (about 1 s at 100 Hz).
+const TRACE_MAX_SAMPLES: usize = 100;
 /// No report for this long and the player stops driving and releases its axes.
 const VLC_STALE_MS: f64 = 2000.0;
 const DEOVR_STALE_MS: f64 = 3000.0;
@@ -215,6 +219,74 @@ impl Default for ScriptStatus {
             active_profile: String::new(),
             profiles: Vec::new(),
         }
+    }
+}
+
+/// One axis in one trace sample.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceAxis {
+    pub axis: String,
+    pub script: Option<f64>,
+    pub pattern: Option<f64>,
+    pub blend: f64,
+    pub out: f64,
+}
+
+/// Every axis the player wrote on one tick.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceSample {
+    /// Player clock (ms, monotonic since app start).
+    pub t: f64,
+    pub axes: Vec<TraceAxis>,
+}
+
+/// The `script-player-trace` event: the samples since the last one.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceBatch {
+    pub samples: Vec<TraceSample>,
+}
+
+/// Collects per-tick traces and hands out a batch every `TRACE_EVERY_MS`.
+/// Ticks that write nothing add nothing, so an idle or paused player emits
+/// no trace events.
+#[derive(Debug, Default)]
+struct TraceBatcher {
+    pending: Vec<TraceSample>,
+    last_emit_ms: f64,
+}
+
+impl TraceBatcher {
+    fn push(&mut self, now_ms: f64, traces: &[(String, player::AxisTrace)]) {
+        if traces.is_empty() {
+            return;
+        }
+        if self.pending.len() >= TRACE_MAX_SAMPLES {
+            self.pending.remove(0);
+        }
+        self.pending.push(TraceSample {
+            t: now_ms,
+            axes: traces
+                .iter()
+                .map(|(axis, tr)| TraceAxis {
+                    axis: axis.clone(),
+                    script: tr.script,
+                    pattern: tr.pattern,
+                    blend: tr.blend,
+                    out: tr.out,
+                })
+                .collect(),
+        });
+    }
+
+    fn take_due(&mut self, now_ms: f64) -> Option<TraceBatch> {
+        if self.pending.is_empty() || now_ms - self.last_emit_ms < TRACE_EVERY_MS {
+            return None;
+        }
+        self.last_emit_ms = now_ms;
+        Some(TraceBatch { samples: std::mem::take(&mut self.pending) })
     }
 }
 
@@ -487,6 +559,7 @@ async fn run_player_loop() {
     let mut last_status_ms = f64::MIN;
     let mut last_status: Option<ScriptStatus> = None;
     let mut last_mask = 0u8;
+    let mut traces = TraceBatcher::default();
 
     loop {
         interval.tick().await;
@@ -622,6 +695,13 @@ async fn run_player_loop() {
             last_mask = out.owned_mask;
         }
 
+        traces.push(now, &out.traces);
+        if let Some(batch) = traces.take_due(now) {
+            if let Some(h) = get_app_handle() {
+                let _ = h.emit("script-player-trace", &batch);
+            }
+        }
+
         if now - last_status_ms >= STATUS_EVERY_MS {
             last_status_ms = now;
             let status = build_status(&settings, view.as_ref(), live, &core, out.owned_mask, &load_errors, scripts_found);
@@ -749,6 +829,18 @@ pub fn profile_op(s: &mut ScriptSettings, op: &str, name: Option<&str>, number: 
 pub async fn script_profile(op: String, name: Option<String>, number: Option<usize>) -> Result<ScriptSettings, String> {
     let s = update_settings(|cur| profile_op(cur, &op, name.as_deref(), number))?;
     crate::settings::update_scripts(s.clone()).await?;
+    Ok(s)
+}
+
+/// Height of the "Now playing" waves (view only). Saved after a short debounce.
+#[tauri::command]
+pub async fn script_set_trace_height(px: u32) -> Result<ScriptSettings, String> {
+    let px = px.clamp(crate::settings::TRACE_HEIGHT_MIN_PX, crate::settings::TRACE_HEIGHT_MAX_PX);
+    let s = update_settings(|cur| {
+        cur.trace_height_px = px;
+        Ok(false)
+    })?;
+    schedule_persist();
     Ok(s)
 }
 
@@ -949,6 +1041,28 @@ mod tests {
         assert_eq!(s.active_profile, profiles::MFP);
         assert!(profile_op(&mut s, "select", Some("  "), None).is_err());
         assert!(profile_op(&mut s, "explode", None, None).is_err());
+    }
+
+    #[test]
+    fn trace_batches_every_tick_and_stays_quiet_when_idle() {
+        let tr = player::AxisTrace { script: Some(0.2), pattern: Some(0.8), blend: 0.5, out: 0.5 };
+        let mut b = TraceBatcher::default();
+        b.push(0.0, &[]);
+        assert_eq!(b.take_due(100.0), None, "nothing written, nothing emitted");
+        b.push(100.0, &[("L0".into(), tr)]);
+        b.push(110.0, &[("L0".into(), tr)]);
+        let batch = b.take_due(110.0).expect("due");
+        assert_eq!(batch.samples.len(), 2, "every tick's sample is kept");
+        assert_eq!(batch.samples[1].t, 110.0);
+        assert_eq!(
+            batch.samples[0].axes[0],
+            TraceAxis { axis: "L0".into(), script: Some(0.2), pattern: Some(0.8), blend: 0.5, out: 0.5 }
+        );
+        b.push(120.0, &[("L0".into(), tr)]);
+        assert_eq!(b.take_due(130.0), None, "not yet: ~30 events a second");
+        assert!(b.take_due(143.0).is_some());
+        let json = serde_json::to_value(TraceBatch { samples: vec![] }).unwrap();
+        assert!(json.get("samples").is_some());
     }
 
     #[test]

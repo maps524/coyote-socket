@@ -76,6 +76,21 @@ impl Default for PatternInput {
     }
 }
 
+/// What one write was made of, for the "Now playing" trace graph. Recorded
+/// from the very values `step` used, so the graph shows the real blend.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct AxisTrace {
+    /// Raw script value at the offset-adjusted time (`None`: no script).
+    pub script: Option<f64>,
+    /// Pattern shape value this tick, whether or not it is blended in.
+    pub pattern: Option<f64>,
+    /// Blend amount used (0 = script only).
+    pub blend: f64,
+    /// What was written: `lerp(script, pattern, blend)` after any ease or
+    /// release ramp.
+    pub out: f64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Ease {
     from: f64,
@@ -95,6 +110,8 @@ pub struct AxisDriver {
     /// A seek seen while nothing was written; consumed by the next write.
     pending_seek: bool,
     last_offset_ms: Option<f64>,
+    /// Components of the last write; `None` on ticks that wrote nothing.
+    last_trace: Option<AxisTrace>,
 }
 
 pub fn smoothstep(p: f64) -> f64 {
@@ -113,6 +130,7 @@ impl AxisDriver {
             ease: None,
             pending_seek: false,
             last_offset_ms: None,
+            last_trace: None,
         }
     }
 
@@ -127,6 +145,7 @@ impl AxisDriver {
             ease: None,
             pending_seek: false,
             last_offset_ms: None,
+            last_trace: None,
         }
     }
 
@@ -136,6 +155,11 @@ impl AxisDriver {
 
     pub fn last_out(&self) -> Option<f64> {
         self.last_out
+    }
+
+    /// Components of this tick's write, or `None` if it wrote nothing.
+    pub fn last_trace(&self) -> Option<AxisTrace> {
+        self.last_trace
     }
 
     /// The raw script value at the offset-adjusted time.
@@ -168,16 +192,25 @@ impl AxisDriver {
         let patterned = pat.blend > 0.0;
         let running = inp.playing || (patterned && pat.while_paused);
         let phase = self.osc.advance(inp.now_ms, pat.speed_hz, running);
+        self.last_trace = None;
         if !running {
             return None;
         }
         let script = self.script_value(inp);
+        let pat_value = pattern::shape(pat.kind, phase);
         let target = if patterned {
-            pattern::blend(script, pattern::shape(pat.kind, phase), pat.blend)
+            pattern::blend(script, pat_value, pat.blend)
         } else {
             script?
         };
-        Some(self.ease_and_record(target, inp))
+        let out = self.ease_and_record(target, inp);
+        self.last_trace = Some(AxisTrace {
+            script,
+            pattern: Some(pat_value),
+            blend: if patterned { pat.blend.clamp(0.0, 1.0) } else { 0.0 },
+            out,
+        });
+        Some(out)
     }
 
     /// Apply the ease to an already-computed target and remember the output.
@@ -249,6 +282,8 @@ pub struct CoreInput {
 pub struct CoreOutput {
     pub writes: Vec<(String, f64)>,
     pub owned_mask: u8,
+    /// One entry per write, in the same order, for the trace graph.
+    pub traces: Vec<(String, AxisTrace)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -345,6 +380,9 @@ impl PlayerCore {
             };
             if let Some(v) = driver.step(&t) {
                 out.writes.push((axis.clone(), v));
+                if let Some(tr) = driver.last_trace() {
+                    out.traces.push((axis.clone(), tr));
+                }
             }
             out.owned_mask |= ownership::mask_for([axis.as_str()]);
         }
@@ -363,6 +401,7 @@ impl PlayerCore {
                 r.from * (1.0 - smoothstep(p))
             };
             out.writes.push((axis.clone(), v));
+            out.traces.push((axis.clone(), AxisTrace { script: None, pattern: None, blend: 0.0, out: v }));
             out.owned_mask |= ownership::mask_for([axis.as_str()]);
         }
         for axis in done {
@@ -815,6 +854,46 @@ mod tests {
         assert!(c.is_releasing("R0"));
         assert!(value(&o, "R0").unwrap() > 0.0, "ramps from its last value");
         assert!(ownership::is_owned_in(o.owned_mask, "R0"), "owned until the ramp ends");
+    }
+
+    /// The trace carries exactly what the player computed: the script sample,
+    /// the pattern shape, and an output equal to lerp(script, pattern, blend).
+    #[test]
+    fn trace_payload_is_what_the_player_computed() {
+        let mut c = core_with(&["L0"]);
+        let mut t = 0.0;
+        let mut last = CoreOutput::default();
+        while t <= 1500.0 {
+            let mut i = with_pattern(cin(t, true, true), "L0", 0.4);
+            i.ease_ms = 0.0;
+            last = c.tick(&i);
+            t += 10.0;
+        }
+        assert_eq!(last.traces.len(), last.writes.len(), "one trace per write");
+        let (axis, tr) = &last.traces[0];
+        assert_eq!(axis, "L0");
+        let written = value(&last, "L0").unwrap();
+        assert_eq!(tr.out, written, "out is what reached process_command");
+        let script = tr.script.unwrap();
+        assert!((script - (5000.0 + 1500.0) / 10_000.0).abs() < 1e-9, "script sample: {script}");
+        let pat = tr.pattern.unwrap();
+        // Sine at 1 Hz from rest; the phase advanced 1.5 s -> 0.5 -> peak.
+        assert!((pat - pattern::shape(PatternKind::Sine, 0.5)).abs() < 1e-6, "pattern: {pat}");
+        assert_eq!(tr.blend, 0.4);
+        let lerp = script + (pat - script) * 0.4;
+        assert!((tr.out - lerp).abs() < 1e-9, "blended = lerp: {} vs {lerp}", tr.out);
+    }
+
+    #[test]
+    fn trace_is_empty_when_nothing_is_written_and_marks_release_ramps() {
+        let mut c = core_with(&["L0"]);
+        run(&mut c, 0.0, 1000.0, true, true);
+        let paused = c.tick(&cin(1010.0, true, false));
+        assert!(paused.traces.is_empty(), "paused writes nothing, traces nothing");
+        let o = c.tick(&cin(1020.0, false, false));
+        let (_, tr) = o.traces.iter().find(|(a, _)| a == "L0").unwrap();
+        assert_eq!(tr.script, None);
+        assert_eq!(Some(tr.out), value(&o, "L0"), "release ramp is traced as output only");
     }
 
     #[test]

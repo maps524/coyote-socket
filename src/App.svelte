@@ -40,7 +40,7 @@
     type FullAppState
   } from './lib/stores/stateSync.js';
   import { currentInputSource } from './lib/stores/inputSource.js';
-  import { presetSelectionStore, setSelectedPreset, clearSelectedPreset } from './lib/stores/presetSelection.js';
+  import { presetSelectionStore, setSelectedPreset, clearSelectedPreset, restoreSavedSelection } from './lib/stores/presetSelection.js';
   import type { AppSettings, ChannelPreset, ChannelSettings, ChordPart, GamepadBinding, GamepadBindings, PresetEcosystem } from './lib/types/settings';
   import type { NoInputBehavior } from './lib/types/modulation';
   import { coyoteService } from './lib/services/CoyoteService.js';
@@ -545,6 +545,7 @@
     try {
       presets = await invoke<ChannelPreset[]>('get_presets');
       console.log('[Presets] Loaded', presets.length, 'presets');
+      await restoreSavedSelection();
 
       // If preset was restored from sessionStorage, initialize lastSavedPresetState
       // with the ORIGINAL preset values (not current channel values) for dirty tracking

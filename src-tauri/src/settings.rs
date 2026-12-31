@@ -584,6 +584,17 @@ pub struct ScriptSettings {
     /// bound to something else ("action: existing action").
     #[serde(default)]
     pub binding_conflicts: Vec<String>,
+    /// Height (px) of each axis's wave in the "Now playing" strip. View
+    /// only; does not affect output.
+    #[serde(default = "default_trace_height_px")]
+    pub trace_height_px: u32,
+}
+
+pub const TRACE_HEIGHT_MIN_PX: u32 = 16;
+pub const TRACE_HEIGHT_MAX_PX: u32 = 160;
+
+fn default_trace_height_px() -> u32 {
+    40
 }
 
 /// A named set of script behavior. See `script::profiles`.
@@ -680,6 +691,7 @@ impl Default for ScriptSettings {
             active_profile: String::new(),
             default_bindings_version: 0,
             binding_conflicts: Vec::new(),
+            trace_height_px: default_trace_height_px(),
         }
     }
 }
@@ -698,6 +710,10 @@ pub struct AppSettings {
     pub gamepad_bindings: GamepadBindings,
     #[serde(default)]
     pub scripts: ScriptSettings,
+    /// Last selected preset per ecosystem ("tcode" / "buttplug"), restored at
+    /// startup so the selector does not come up as "None".
+    #[serde(default)]
+    pub selected_presets: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -712,6 +728,7 @@ impl Default for AppSettings {
             general: GeneralSettings::default(),
             gamepad_bindings: GamepadBindings::default(),
             scripts: ScriptSettings::default(),
+            selected_presets: Default::default(),
         }
     }
 }
@@ -770,6 +787,7 @@ impl LegacyAppSettings {
             general: self.general,
             gamepad_bindings: GamepadBindings::default(),
             scripts: ScriptSettings::default(),
+            selected_presets: Default::default(),
         }
     }
 }
@@ -938,6 +956,22 @@ pub async fn update_scripts(scripts: ScriptSettings) -> Result<(), String> {
     let mut settings = state.write().await;
     settings.scripts = scripts;
     save_settings_to_disk(&settings)
+}
+
+/// Remember (or with an empty name, forget) the selected preset for an
+/// ecosystem. Writes only when it changed.
+pub async fn set_selected_preset(ecosystem: String, name: String) -> Result<(), String> {
+    let state = init_settings().await;
+    let mut settings = state.write().await;
+    let changed = if name.is_empty() {
+        settings.selected_presets.remove(&ecosystem).is_some()
+    } else {
+        settings.selected_presets.insert(ecosystem, name.clone()).as_deref() != Some(name.as_str())
+    };
+    if changed {
+        save_settings_to_disk(&settings)?;
+    }
+    Ok(())
 }
 
 /// Update just general settings

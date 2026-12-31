@@ -1132,6 +1132,17 @@ async fn toggle_output_paused() -> Result<bool, String> {
 // Preset Commands
 // ============================================================================
 
+/// Last selected preset per ecosystem, so the selector restores at startup.
+#[tauri::command]
+async fn get_selected_presets() -> Result<std::collections::BTreeMap<String, String>, String> {
+    Ok(settings::get_settings().await.selected_presets)
+}
+
+#[tauri::command]
+async fn set_selected_preset(ecosystem: String, name: String) -> Result<(), String> {
+    settings::set_selected_preset(ecosystem, name).await
+}
+
 #[tauri::command]
 async fn get_presets() -> Result<Vec<ChannelPreset>, String> {
     Ok(settings::get_presets().await)
@@ -1311,6 +1322,8 @@ fn main() {
             toggle_output_paused,
             // Preset commands
             get_presets,
+            get_selected_presets,
+            set_selected_preset,
             save_preset,
             delete_preset,
             rename_preset,
@@ -1330,7 +1343,8 @@ fn main() {
             script::script_profile,
             script::script_scan_folders,
             script::script_rescan,
-            script::script_test_connection
+            script::script_test_connection,
+            script::script_set_trace_height
         ])
         .setup(|app| {
             // Initialize the ring buffer logger

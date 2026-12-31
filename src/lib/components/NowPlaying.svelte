@@ -1,8 +1,13 @@
 <script lang="ts">
   import { Film, Minus, Plus, RotateCcw, ChevronUp, ChevronDown } from 'lucide-svelte';
   import { channelA, channelB } from '$lib/stores/channels';
+  import ScriptTraceGraph, { TRACE_COLORS } from './ScriptTraceGraph.svelte';
   import {
     scriptStatus,
+    scriptSettings,
+    setTraceHeight,
+    TRACE_HEIGHT_MIN,
+    TRACE_HEIGHT_MAX,
     nudgeScript,
     profileAction,
     formatOffset,
@@ -16,6 +21,21 @@
   const PATTERN_LABEL: Record<string, string> = { sine: 'Sine', triangle: 'Triangle', saw: 'Saw', square: 'Square' };
 
   let status = $derived($scriptStatus);
+
+  /** Wave height: follows the saved setting, moves locally while dragging. */
+  let dragHeight: number | null = $state(null);
+  let traceHeight = $derived(dragHeight ?? $scriptSettings?.traceHeightPx ?? 40);
+  let heightSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  function onHeightInput(e: Event) {
+    const v = Number((e.currentTarget as HTMLInputElement).value);
+    dragHeight = v;
+    // Debounce the save; the backend persists it.
+    if (heightSaveTimer) clearTimeout(heightSaveTimer);
+    heightSaveTimer = setTimeout(async () => {
+      await setTraceHeight(v);
+      dragHeight = null;
+    }, 250);
+  }
 
   /** T-Code axes any channel parameter is linked to. */
   let linkedAxes = $derived.by(() => {
@@ -140,14 +160,14 @@
           <span class="w-[4.5rem] text-center">Pattern</span>
           <span class="w-[4.75rem] text-center">Blend</span>
           <span class="w-[4.75rem] text-center">Speed</span>
-          <span class="w-16"></span>
           <span class="w-[6.5rem] text-center">Offset</span>
         </div>
       {/if}
       {#each rows as row (row.axis)}
-        <div class="flex items-center gap-2 min-w-0 {row.linked ? '' : 'opacity-60'}" data-testid="now-playing-axis-{row.axis}">
+        <div class="space-y-1 {row.linked ? '' : 'opacity-60'}">
+        <div class="flex items-center gap-2 min-w-0" data-testid="now-playing-axis-{row.axis}">
           <span class="font-mono w-6 shrink-0">{row.axis}</span>
-          <span class="flex-1 flex items-center gap-2 min-w-0">
+          <span class="flex-1 flex items-center gap-2 min-w-0 overflow-hidden">
             {#if row.owned && row.script}
               <span class="shrink-0 rounded px-1.5 py-0.5 bg-primary/15 text-primary" title="The script drives this axis; WebSocket T-Code for it is ignored">Script</span>
               <span class="truncate text-muted-foreground" title={row.script ?? ''}>{row.script}</span>
@@ -161,7 +181,7 @@
               <span class="truncate text-muted-foreground">no script for this axis</span>
             {/if}
             {#if !row.linked}
-              <span class="shrink-0 text-muted-foreground" title="No channel parameter is linked to this axis, so it has no effect">(no channel linked)</span>
+              <span class="min-w-[2.5rem] truncate text-muted-foreground" title="No channel parameter is linked to this axis, so it has no effect">(no channel linked)</span>
             {/if}
           </span>
 
@@ -207,14 +227,6 @@
             </span>
           </span>
 
-          <span class="w-16 shrink-0">
-            {#if row.value !== null}
-              <span class="block w-16 h-1.5 rounded bg-muted overflow-hidden" title="{row.axis} output now: {Math.round(row.value * 100)}%">
-                <span class="block h-full bg-primary" style="width: {Math.round(row.value * 100)}%"></span>
-              </span>
-            {/if}
-          </span>
-
           <!-- Time offset for this axis -->
           <span class="flex items-center gap-0.5 shrink-0 w-[6.5rem]" title="{row.axis} time offset, added to the global offset. Plus plays this axis's script later, minus earlier.">
             <button class={btn} title="{row.axis} offset earlier (script plays sooner)" aria-label="{row.axis} offset earlier" onclick={() => nudgeScript(row.axis, 'offset', 'down')}>
@@ -229,7 +241,34 @@
             </button>
           </span>
         </div>
+        {#if row.owned || row.script}
+          <div class="pl-8">
+            <ScriptTraceGraph axis={row.axis} height={traceHeight} />
+          </div>
+        {/if}
+        </div>
       {/each}
+      {#if rows.some((r) => r.owned || r.script)}
+        <div class="flex items-center gap-3 pl-8 flex-wrap {label}" data-testid="now-playing-trace-legend">
+          <span class="flex items-center gap-1"><span class="inline-block w-3 h-0.5 rounded" style="background: {TRACE_COLORS.script}"></span>Script</span>
+          <span class="flex items-center gap-1" title="Faint while its blend is 0%: it shows what would be mixed in"><span class="inline-block w-3 h-0.5 rounded" style="background: {TRACE_COLORS.pattern}"></span>Pattern</span>
+          <span class="flex items-center gap-1"><span class="inline-block w-3 h-[3px] rounded" style="background: {TRACE_COLORS.out}"></span>Output</span>
+          <label class="ml-auto flex items-center gap-1.5" title="Height of each axis's wave">
+            <span>Wave height</span>
+            <input
+              type="range"
+              min={TRACE_HEIGHT_MIN}
+              max={TRACE_HEIGHT_MAX}
+              step="4"
+              value={traceHeight}
+              oninput={onHeightInput}
+              class="w-20 h-1 cursor-pointer accent-primary"
+              data-testid="now-playing-wave-height"
+            />
+            <span class="font-mono w-9 normal-case">{traceHeight}px</span>
+          </label>
+        </div>
+      {/if}
     {/if}
   </div>
 {/if}
