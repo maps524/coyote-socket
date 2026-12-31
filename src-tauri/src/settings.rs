@@ -405,6 +405,10 @@ pub struct KeyboardShortcuts {
     pub cycle_preset_forward: String,
     #[serde(default)]
     pub cycle_preset_back: String,
+    /// Keys for parameterized actions (`scriptOffsetUp:R2`, `profileNext`,
+    /// ...), keyed by action name like the fields above. Empty = unbound.
+    #[serde(flatten, default)]
+    pub extra: std::collections::BTreeMap<String, String>,
 }
 
 fn default_toggle_output_pause() -> String {
@@ -499,6 +503,7 @@ impl Default for KeyboardShortcuts {
             cycle_preset: String::new(),
             cycle_preset_forward: String::new(),
             cycle_preset_back: String::new(),
+            extra: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -526,6 +531,11 @@ impl Default for GeneralSettings {
 
 /// Script player settings (`scripts` section). Every field defaults, so
 /// settings files from before the script player load unchanged.
+///
+/// The behavior fields (`global_offset_ms`, `axes`, `seek_ease_ms`,
+/// `patterns_while_paused`, `patterns_without_script`) are the working copy
+/// of the active profile: every edit is written back to it, and switching
+/// profiles loads the other profile's values here.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ScriptSettings {
@@ -543,7 +553,7 @@ pub struct ScriptSettings {
     pub axis_map: Vec<ScriptAxisMapEntry>,
     /// Global timing offset in ms. The script is sampled at
     /// `position - global_offset_ms - axis offset`, so a positive offset
-    /// plays the script later.
+    /// plays the script later (the same sign as MultiFunPlayer).
     pub global_offset_ms: f64,
     pub global_offset_step_ms: f64,
     /// Per-axis settings keyed by axis name (L0..R2).
@@ -551,6 +561,7 @@ pub struct ScriptSettings {
     /// Ease-in after a seek or (re)start, ms. 0 disables.
     pub seek_ease_ms: u32,
     /// How far the clock may run past the last player report, media ms.
+    /// Never below 2 s (see `script::extrapolation_cap`).
     pub max_extrapolation_ms: u32,
     pub interpolation: crate::script::sampler::Interpolation,
     /// Keep blended patterns running while the media is paused.
@@ -558,6 +569,48 @@ pub struct ScriptSettings {
     /// Drive pattern-only axes on videos with no matching script. Off by
     /// default, so a saved blend does not start a pattern on any video.
     pub patterns_without_script: bool,
+    /// Named behavior profiles. Empty in a file from before profiles: the
+    /// built-in set is installed on load and "MFP" becomes active.
+    #[serde(default)]
+    pub profiles: Vec<ScriptProfile>,
+    #[serde(default)]
+    pub active_profile: String,
+    /// Which set of default script gamepad bindings has been merged into
+    /// `gamepadBindings` (0 = none yet). Merged once, so a binding the user
+    /// clears stays cleared.
+    #[serde(default)]
+    pub default_bindings_version: u32,
+    /// Default bindings that were not added because their combo was already
+    /// bound to something else ("action: existing action").
+    #[serde(default)]
+    pub binding_conflicts: Vec<String>,
+}
+
+/// A named set of script behavior. See `script::profiles`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ScriptProfile {
+    pub name: String,
+    pub description: String,
+    pub global_offset_ms: f64,
+    pub axes: std::collections::BTreeMap<String, ScriptAxisSettings>,
+    pub seek_ease_ms: u32,
+    pub patterns_while_paused: bool,
+    pub patterns_without_script: bool,
+}
+
+impl Default for ScriptProfile {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            description: String::new(),
+            global_offset_ms: 0.0,
+            axes: std::collections::BTreeMap::new(),
+            seek_ease_ms: 500,
+            patterns_while_paused: false,
+            patterns_without_script: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -573,12 +626,14 @@ pub struct ScriptAxisSettings {
     pub offset_ms: f64,
     pub offset_step_ms: f64,
     pub pattern: crate::script::pattern::PatternKind,
-    /// Pattern speed in cycles per second.
-    pub pattern_speed_hz: f64,
+    /// Pattern speed as in MultiFunPlayer: a multiplier on a 4 s base
+    /// period, so 1 = 0.25 cycles per second and 16 = 4 per second.
+    pub pattern_speed: f64,
     /// 0..1: 0 = script only, 1 = pattern only.
     pub pattern_blend: f64,
     pub blend_step: f64,
-    pub speed_step_hz: f64,
+    /// Speed step, in the same units as `pattern_speed`.
+    pub speed_step: f64,
 }
 
 impl Default for ScriptAxisSettings {
@@ -587,10 +642,10 @@ impl Default for ScriptAxisSettings {
             offset_ms: 0.0,
             offset_step_ms: 10.0,
             pattern: crate::script::pattern::PatternKind::Sine,
-            pattern_speed_hz: 1.0,
+            pattern_speed: 1.0,
             pattern_blend: 0.0,
             blend_step: 0.02,
-            speed_step_hz: 0.25,
+            speed_step: 0.25,
         }
     }
 }
@@ -617,14 +672,17 @@ impl Default for ScriptSettings {
             global_offset_step_ms: 10.0,
             axes: std::collections::BTreeMap::new(),
             seek_ease_ms: 500,
-            max_extrapolation_ms: 500,
+            max_extrapolation_ms: 2000,
             interpolation: crate::script::sampler::Interpolation::Pchip,
             patterns_while_paused: false,
             patterns_without_script: false,
+            profiles: Vec::new(),
+            active_profile: String::new(),
+            default_bindings_version: 0,
+            binding_conflicts: Vec::new(),
         }
     }
 }
-
 /// Complete application settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -726,8 +784,13 @@ fn load_settings_from_disk() -> AppSettings {
             Ok(contents) => {
                 // First try the new format
                 match serde_json::from_str::<AppSettings>(&contents) {
-                    Ok(settings) => {
+                    Ok(mut settings) => {
                         println!("[Settings] Loaded from {:?}", path);
+                        if crate::script::upgrade_settings(&mut settings) {
+                            if let Err(e) = save_settings_to_disk(&settings) {
+                                println!("[Settings] Failed to save upgraded settings: {}", e);
+                            }
+                        }
                         return settings;
                     }
                     Err(new_err) => {
@@ -737,7 +800,8 @@ fn load_settings_from_disk() -> AppSettings {
                         match serde_json::from_str::<LegacyAppSettings>(&contents) {
                             Ok(legacy) => {
                                 println!("[Settings] Detected legacy format, migrating...");
-                                let migrated = legacy.migrate();
+                                let mut migrated = legacy.migrate();
+                                crate::script::upgrade_settings(&mut migrated);
 
                                 // Save migrated settings
                                 if let Err(e) = save_settings_to_disk(&migrated) {
@@ -769,7 +833,8 @@ fn load_settings_from_disk() -> AppSettings {
         println!("[Settings] No settings file found, using defaults");
     }
 
-    let defaults = AppSettings::default();
+    let mut defaults = AppSettings::default();
+    crate::script::upgrade_settings(&mut defaults);
     // Save defaults to disk so the file exists
     if let Err(e) = save_settings_to_disk(&defaults) {
         println!("[Settings] Failed to save defaults: {}", e);

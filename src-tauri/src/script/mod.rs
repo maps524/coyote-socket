@@ -22,6 +22,7 @@
 //! the V2 ramp the authority for every window, bypass the downsampler, and
 //! add up to one interval of lag for no gain in smoothness.
 
+pub mod bindings;
 pub mod clock;
 pub mod deovr;
 pub mod funscript;
@@ -30,6 +31,7 @@ pub mod naming;
 pub mod ownership;
 pub mod pattern;
 pub mod player;
+pub mod profiles;
 pub mod sampler;
 pub mod source;
 pub mod vlc;
@@ -53,9 +55,13 @@ const STATUS_EVERY_MS: f64 = 200.0;
 /// No report for this long and the player stops driving and releases its axes.
 const VLC_STALE_MS: f64 = 2000.0;
 const DEOVR_STALE_MS: f64 = 3000.0;
-/// DeoVR reports about once a second, so a 500 ms extrapolation cap would
-/// stall the script for half of every second. Its cap never goes below this.
-const DEOVR_MIN_EXTRAPOLATION_MS: f64 = 1200.0;
+/// The clock may run this far (media ms) past the top of the last report's
+/// window. VLC publishes changes up to ~550 ms apart and DeoVR about once a
+/// second, so less than this would freeze the script between reports. The
+/// stale window still stops and ramps down a player that stops answering.
+const MIN_EXTRAPOLATION_MS: f64 = 2000.0;
+/// DeoVR's reports are exact positions, within this network jitter (ms).
+const DEOVR_TOLERANCE_MS: f64 = 60.0;
 
 // ---------------------------------------------------------------------------
 // Shared state
@@ -89,6 +95,14 @@ impl SourceKey {
         }
     }
 
+    fn report_model(&self) -> clock::ReportModel {
+        if self.kind == "deovr" {
+            clock::ReportModel::Precise { tolerance_ms: DEOVR_TOLERANCE_MS }
+        } else {
+            clock::ReportModel::Quantized
+        }
+    }
+
     fn stale_ms(&self) -> f64 {
         if self.kind == "deovr" {
             DEOVR_STALE_MS
@@ -100,13 +114,8 @@ impl SourceKey {
 
 /// The clock's extrapolation cap for a source kind. Not part of the key: a
 /// change is applied to the running clock in place, without reconnecting.
-fn extrapolation_cap(kind: &str, s: &ScriptSettings) -> f64 {
-    let c = s.max_extrapolation_ms as f64;
-    if kind == "deovr" {
-        c.max(DEOVR_MIN_EXTRAPOLATION_MS)
-    } else {
-        c
-    }
+fn extrapolation_cap(_kind: &str, s: &ScriptSettings) -> f64 {
+    (s.max_extrapolation_ms as f64).max(MIN_EXTRAPOLATION_MS)
 }
 
 struct Shared {
@@ -152,8 +161,17 @@ pub struct AxisStatus {
     pub offset_ms: f64,
     pub offset_step_ms: f64,
     pub pattern: pattern::PatternKind,
-    pub pattern_speed_hz: f64,
+    /// MFP-style speed multiplier (see `pattern.rs`).
+    pub pattern_speed: f64,
     pub pattern_blend: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileInfo {
+    pub name: String,
+    pub description: String,
+    pub builtin: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -173,6 +191,8 @@ pub struct ScriptStatus {
     pub axes: Vec<AxisStatus>,
     pub load_errors: Vec<String>,
     pub scripts_found: usize,
+    pub active_profile: String,
+    pub profiles: Vec<ProfileInfo>,
 }
 
 impl Default for ScriptStatus {
@@ -192,6 +212,8 @@ impl Default for ScriptStatus {
             axes: Vec::new(),
             load_errors: Vec::new(),
             scripts_found: 0,
+            active_profile: String::new(),
+            profiles: Vec::new(),
         }
     }
 }
@@ -221,6 +243,8 @@ where
     let mut sh = shared().lock().unwrap();
     let mut next = (*sh.settings).clone();
     let jump = edit(&mut next)?;
+    profiles::normalize(&mut next);
+    profiles::sync_active(&mut next);
     if jump {
         sh.jump_epoch += 1;
     }
@@ -247,7 +271,7 @@ fn apply_locked(sh: &mut Shared, new: ScriptSettings) {
         if let Some(key) = key {
             log_info!("[script] player source: {} {}:{}", key.kind, key.host, key.port);
             let cap = extrapolation_cap(&key.kind, &new);
-            let state = Arc::new(Mutex::new(SourceState::new(now_ms(), cap)));
+            let state = Arc::new(Mutex::new(SourceState::new(now_ms(), cap, key.report_model())));
             let st = state.clone();
             let k = key.clone();
             let handle = tauri::async_runtime::spawn(async move {
@@ -322,10 +346,10 @@ pub fn nudge_settings(s: &mut ScriptSettings, target: &str, field: &str, op: &st
                     entry.pattern_blend =
                         round_to(entry.pattern_blend + dir * entry.blend_step * scale, 1000.0).clamp(0.0, 1.0)
                 }
-                ("speed", "reset") => entry.pattern_speed_hz = 1.0,
+                ("speed", "reset") => entry.pattern_speed = 1.0,
                 ("speed", _) => {
-                    entry.pattern_speed_hz = round_to(entry.pattern_speed_hz + dir * entry.speed_step_hz * scale, 1000.0)
-                        .clamp(0.0, pattern::MAX_SPEED_HZ)
+                    entry.pattern_speed = round_to(entry.pattern_speed + dir * entry.speed_step * scale, 1000.0)
+                        .clamp(0.0, pattern::MAX_SPEED)
                 }
                 ("pattern", "reset") => entry.pattern = pattern::PatternKind::Sine,
                 ("pattern", _) => entry.pattern = cycle_pattern(entry.pattern, dir),
@@ -410,6 +434,23 @@ fn load_for_media(settings: &ScriptSettings, media: &str) -> Loaded {
 // ---------------------------------------------------------------------------
 // Player loop
 // ---------------------------------------------------------------------------
+
+/// Bring a loaded settings file up to date: install the built-in profiles on
+/// first run and merge the default script gamepad bindings once. Returns
+/// whether anything changed (so the caller saves).
+pub fn upgrade_settings(app: &mut crate::settings::AppSettings) -> bool {
+    let mut changed = profiles::normalize(&mut app.scripts);
+    if app.scripts.default_bindings_version < bindings::DEFAULT_BINDINGS_VERSION {
+        let conflicts = bindings::merge_defaults(&mut app.gamepad_bindings);
+        for c in &conflicts {
+            println!("[Settings] script binding not pre-mapped: {c}");
+        }
+        app.scripts.binding_conflicts = conflicts;
+        app.scripts.default_bindings_version = bindings::DEFAULT_BINDINGS_VERSION;
+        changed = true;
+    }
+    changed
+}
 
 pub async fn init() {
     let s = crate::settings::get_settings().await.scripts;
@@ -549,7 +590,7 @@ async fn run_player_loop() {
                             a.to_string(),
                             PatternInput {
                                 kind: ax.pattern,
-                                speed_hz: ax.pattern_speed_hz,
+                                speed_hz: pattern::speed_to_hz(ax.pattern_speed),
                                 blend: ax.pattern_blend,
                                 while_paused: settings.patterns_while_paused,
                             },
@@ -617,7 +658,7 @@ fn build_status(
                 offset_ms: ax.offset_ms,
                 offset_step_ms: ax.offset_step_ms,
                 pattern: ax.pattern,
-                pattern_speed_hz: ax.pattern_speed_hz,
+                pattern_speed: ax.pattern_speed,
                 pattern_blend: ax.pattern_blend,
             }
         })
@@ -629,6 +670,16 @@ fn build_status(
         axes,
         load_errors: load_errors.to_vec(),
         scripts_found,
+        active_profile: settings.active_profile.clone(),
+        profiles: settings
+            .profiles
+            .iter()
+            .map(|p| ProfileInfo {
+                name: p.name.clone(),
+                description: p.description.clone(),
+                builtin: profiles::builtin(&p.name).is_some(),
+            })
+            .collect(),
         ..Default::default()
     };
     if let Some(v) = view {
@@ -672,6 +723,32 @@ pub async fn script_get_status() -> Result<ScriptStatus, String> {
 pub async fn script_nudge(target: String, field: String, op: String, scale: Option<f64>) -> Result<ScriptSettings, String> {
     let s = update_settings(|cur| nudge_settings(cur, &target, &field, &op, scale.unwrap_or(1.0)))?;
     schedule_persist();
+    Ok(s)
+}
+
+/// Profile operations: `op` is "select" (by `name`), "number" (1-based
+/// `number`), "next", "prev", "create" (`name`, from the current behavior),
+/// "delete" (`name`) or "restore" (`name`, a built-in, to shipped values).
+/// Switching is a discrete jump, so driven axes ease to the new behavior.
+pub fn profile_op(s: &mut ScriptSettings, op: &str, name: Option<&str>, number: Option<usize>) -> Result<bool, String> {
+    let need_name = || name.map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| format!("{op} needs a name"));
+    match op {
+        "select" => profiles::select(s, need_name()?)?,
+        "number" => profiles::select_number(s, number.ok_or("number needs a number")?)?,
+        "next" => profiles::step(s, 1)?,
+        "prev" => profiles::step(s, -1)?,
+        "create" => profiles::create(s, need_name()?)?,
+        "delete" => profiles::delete(s, need_name()?)?,
+        "restore" => profiles::restore(s, need_name()?)?,
+        other => return Err(format!("unknown profile op {other}")),
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn script_profile(op: String, name: Option<String>, number: Option<usize>) -> Result<ScriptSettings, String> {
+    let s = update_settings(|cur| profile_op(cur, &op, name.as_deref(), number))?;
+    crate::settings::update_scripts(s.clone()).await?;
     Ok(s)
 }
 
@@ -738,13 +815,16 @@ mod tests {
         assert_eq!(nudge_settings(&mut s, "L0", "blend", "reset", 1.0), Ok(true), "reset eases");
 
         nudge_settings(&mut s, "R2", "speed", "up", 1.0).unwrap();
-        assert_eq!(s.axes["R2"].pattern_speed_hz, 1.25);
+        assert_eq!(s.axes["R2"].pattern_speed, 1.25, "MFP's 0.25 speed step");
         for _ in 0..10 {
             nudge_settings(&mut s, "R2", "speed", "down", 1.0).unwrap();
         }
-        assert_eq!(s.axes["R2"].pattern_speed_hz, 0.0);
+        assert_eq!(s.axes["R2"].pattern_speed, 0.0);
+        s.axes.get_mut("R2").unwrap().pattern_speed = pattern::MAX_SPEED;
+        nudge_settings(&mut s, "R2", "speed", "up", 1.0).unwrap();
+        assert_eq!(s.axes["R2"].pattern_speed, pattern::MAX_SPEED, "never above the cap");
         nudge_settings(&mut s, "R2", "speed", "reset", 1.0).unwrap();
-        assert_eq!(s.axes["R2"].pattern_speed_hz, 1.0);
+        assert_eq!(s.axes["R2"].pattern_speed, 1.0);
 
         assert_eq!(nudge_settings(&mut s, "R2", "pattern", "up", 1.0), Ok(true), "a shape change eases");
         assert_eq!(s.axes["R2"].pattern, pattern::PatternKind::Triangle);
@@ -754,10 +834,12 @@ mod tests {
     }
 
     #[test]
-    fn deovr_cap_has_a_floor_and_vlc_uses_the_setting() {
-        let s = ScriptSettings::default();
-        assert_eq!(extrapolation_cap("deovr", &s), DEOVR_MIN_EXTRAPOLATION_MS);
-        assert_eq!(extrapolation_cap("vlc", &s), 500.0);
+    fn the_cap_has_a_two_second_floor() {
+        let old = ScriptSettings { max_extrapolation_ms: 500, ..Default::default() };
+        assert_eq!(extrapolation_cap("deovr", &old), MIN_EXTRAPOLATION_MS);
+        assert_eq!(extrapolation_cap("vlc", &old), MIN_EXTRAPOLATION_MS, "a saved 500 ms is raised");
+        let more = ScriptSettings { max_extrapolation_ms: 3000, ..Default::default() };
+        assert_eq!(extrapolation_cap("vlc", &more), 3000.0);
         let off = ScriptSettings { player: "off".into(), ..Default::default() };
         assert!(SourceKey::from(&off).is_none());
     }
@@ -841,6 +923,32 @@ mod tests {
         let l = load_for_media(&s, "X.mp4");
         assert_eq!(l.drivers["L0"].script_name.as_deref(), Some("X.Stroke.funscript"), "now stroke is above");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upgrade_installs_profiles_and_merges_bindings_once() {
+        let mut app = crate::settings::AppSettings::default();
+        assert!(upgrade_settings(&mut app));
+        assert_eq!(app.scripts.active_profile, profiles::MFP);
+        assert!(app.scripts.binding_conflicts.is_empty(), "{:?}", app.scripts.binding_conflicts);
+        assert!(app.gamepad_bindings.0.contains_key("patternBlendUp:R2"));
+        assert_eq!(app.gamepad_bindings.0["help"], crate::settings::GamepadBinding::Button { index: 8 }, "stock binding kept");
+        // A binding cleared afterwards is not re-added.
+        app.gamepad_bindings.0.remove("patternBlendUp:R2");
+        assert!(!upgrade_settings(&mut app));
+        assert!(!app.gamepad_bindings.0.contains_key("patternBlendUp:R2"));
+    }
+
+    #[test]
+    fn profile_ops_switch_and_report_errors() {
+        let mut s = ScriptSettings::default();
+        profiles::normalize(&mut s);
+        assert_eq!(profile_op(&mut s, "next", None, None), Ok(true), "a switch is a jump that eases");
+        assert_eq!(s.active_profile, "Script pure");
+        profile_op(&mut s, "number", None, Some(1)).unwrap();
+        assert_eq!(s.active_profile, profiles::MFP);
+        assert!(profile_op(&mut s, "select", Some("  "), None).is_err());
+        assert!(profile_op(&mut s, "explode", None, None).is_err());
     }
 
     #[test]

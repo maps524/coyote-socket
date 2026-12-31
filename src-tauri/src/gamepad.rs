@@ -408,10 +408,11 @@ async fn on_button_press(index: u8) {
         return;
     }
 
-    // Single-button bindings.
+    // Single-button bindings, unless a fully held combo contains the button
+    // (Back alone vs Back + RB + RT: the more specific binding wins).
     for (action, binding) in bindings.iter_bound() {
         if let GamepadBinding::Button { index: bi } = binding {
-            if *bi == index {
+            if *bi == index && !button_superseded(index, &bindings, &active) {
                 emit_action(action);
             }
         }
@@ -599,7 +600,7 @@ async fn emit_repeat_button_actions(delay_ms: u64, interval_ms: u64) {
     for (action, binding) in bindings.iter_bound() {
         match binding {
             GamepadBinding::Button { index } => {
-                if active.buttons.contains(index) {
+                if active.buttons.contains(index) && !button_superseded(*index, &bindings, &active) {
                     active_actions.push(action.to_string());
                 }
             }
@@ -876,6 +877,12 @@ fn combo_superseded(
         }
     }
     false
+}
+
+/// A single-button binding is superseded while a combo containing that
+/// button is fully held.
+fn button_superseded(index: u8, bindings: &GamepadBindings, active: &GamepadActive) -> bool {
+    combo_superseded(&[ChordPart::Button { index }], bindings, active)
 }
 
 /// Evaluate edge-trigger Combo bindings (button-only chords) against current
@@ -1298,3 +1305,37 @@ const XINPUT_BUTTON_MAP: &[(u16, u8)] = &[
     (0x0004, 14), // DPad left  → 14
     (0x0008, 15), // DPad right → 15
 ];
+
+#[cfg(test)]
+mod supersede_tests {
+    use super::*;
+
+    fn bindings(pairs: &[(&str, GamepadBinding)]) -> GamepadBindings {
+        GamepadBindings(pairs.iter().map(|(a, b)| (a.to_string(), b.clone())).collect())
+    }
+
+    /// Back alone is Help in the stock layout; Back + RB + RT is a script
+    /// reset. Holding the chord must not also toggle Help.
+    #[test]
+    fn a_held_chord_supersedes_a_single_button_binding() {
+        let b = bindings(&[
+            ("help", GamepadBinding::Button { index: 8 }),
+            (
+                "scriptOffsetReset:R2",
+                GamepadBinding::Combo {
+                    parts: vec![
+                        ChordPart::Button { index: 5 },
+                        ChordPart::Axis { index: 5, dir: AxisDir::Pos, threshold: 0.5 },
+                        ChordPart::Button { index: 8 },
+                    ],
+                },
+            ),
+        ]);
+        let mut active = GamepadActive::default();
+        active.buttons.insert(8);
+        assert!(!button_superseded(8, &b, &active), "Back alone is still Help");
+        active.buttons.insert(5);
+        active.axis_values.insert(5, 0.9);
+        assert!(button_superseded(8, &b, &active), "inside the chord it is not");
+    }
+}

@@ -923,6 +923,7 @@ async fn save_shortcuts(
     cycle_preset: Option<String>,
     cycle_preset_forward: Option<String>,
     cycle_preset_back: Option<String>,
+    extra: Option<std::collections::BTreeMap<String, String>>,
 ) -> Result<String, String> {
     let shortcuts = KeyboardShortcuts {
         channel_a_freq_up,
@@ -947,6 +948,8 @@ async fn save_shortcuts(
         cycle_preset: cycle_preset.unwrap_or_default(),
         cycle_preset_forward: cycle_preset_forward.unwrap_or_default(),
         cycle_preset_back: cycle_preset_back.unwrap_or_default(),
+        // Parameterized actions (script player, profiles); empty keys dropped.
+        extra: extra.unwrap_or_default().into_iter().filter(|(_, v)| !v.is_empty()).collect(),
     };
     settings::update_shortcuts(shortcuts).await?;
     Ok("Shortcuts saved".to_string())
@@ -1324,6 +1327,7 @@ fn main() {
             script::script_save_settings,
             script::script_get_status,
             script::script_nudge,
+            script::script_profile,
             script::script_scan_folders,
             script::script_rescan,
             script::script_test_connection
