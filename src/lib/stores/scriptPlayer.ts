@@ -25,22 +25,39 @@ export interface ScriptAxisSettings {
   offsetMs: number;
   offsetStepMs: number;
   pattern: PatternKind;
-  /** Cycles per second. */
-  patternSpeedHz: number;
+  /** MultiFunPlayer-style speed: a multiplier on a 4 s cycle (16 = 4 Hz). */
+  patternSpeed: number;
   /** 0 = script only, 1 = pattern only. */
   patternBlend: number;
   blendStep: number;
-  speedStepHz: number;
+  speedStep: number;
+}
+
+/** Mirrors `ScriptProfile` in src-tauri/src/settings.rs. */
+export interface ScriptProfile {
+  name: string;
+  description: string;
+  globalOffsetMs: number;
+  axes: Record<string, ScriptAxisSettings>;
+  seekEaseMs: number;
+  patternsWhilePaused: boolean;
+  patternsWithoutScript: boolean;
+}
+
+export interface ScriptProfileInfo {
+  name: string;
+  description: string;
+  builtin: boolean;
 }
 
 export const DEFAULT_AXIS_SETTINGS: ScriptAxisSettings = {
   offsetMs: 0,
   offsetStepMs: 10,
   pattern: 'sine',
-  patternSpeedHz: 1,
+  patternSpeed: 1,
   patternBlend: 0,
   blendStep: 0.02,
-  speedStepHz: 0.25
+  speedStep: 0.25
 };
 
 /** Mirrors `ScriptSettings` in src-tauri/src/settings.rs. */
@@ -62,6 +79,11 @@ export interface ScriptSettings {
   patternsWhilePaused: boolean;
   /** Drive pattern-only axes even when no script matched the video. */
   patternsWithoutScript: boolean;
+  profiles: ScriptProfile[];
+  activeProfile: string;
+  defaultBindingsVersion: number;
+  /** Default gamepad bindings skipped because the combo was already taken. */
+  bindingConflicts: string[];
 }
 
 export interface ScriptAxisStatus {
@@ -72,7 +94,7 @@ export interface ScriptAxisStatus {
   offsetMs: number;
   offsetStepMs: number;
   pattern: PatternKind;
-  patternSpeedHz: number;
+  patternSpeed: number;
   patternBlend: number;
 }
 
@@ -94,6 +116,8 @@ export interface ScriptStatus {
   axes: ScriptAxisStatus[];
   loadErrors: string[];
   scriptsFound: number;
+  activeProfile: string;
+  profiles: ScriptProfileInfo[];
 }
 
 export interface FolderReport {
@@ -166,6 +190,25 @@ export async function nudgeScript(
   } catch (e) {
     console.warn('[scriptPlayer] nudge failed:', e);
   }
+}
+
+export type ProfileOp = 'select' | 'number' | 'next' | 'prev' | 'create' | 'delete' | 'restore';
+
+/** Switch, create, delete or restore a behavior profile (backend applies and saves). */
+export async function profileAction(op: ProfileOp, name?: string, number?: number): Promise<string | null> {
+  try {
+    const saved = await invoke<ScriptSettings>('script_profile', { op, name: name ?? null, number: number ?? null });
+    scriptSettings.set(saved);
+    return null;
+  } catch (e) {
+    console.warn('[scriptPlayer] profile action failed:', e);
+    return String(e);
+  }
+}
+
+/** Pattern speed as MFP shows it: `16x`. */
+export function formatSpeed(speed: number): string {
+  return `${Number.isInteger(speed) ? speed : speed.toFixed(2)}x`;
 }
 
 export function formatOffset(ms: number): string {

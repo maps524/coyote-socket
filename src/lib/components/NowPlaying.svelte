@@ -1,11 +1,13 @@
 <script lang="ts">
-  import { Film, Minus, Plus, RotateCcw } from 'lucide-svelte';
+  import { Film, Minus, Plus, RotateCcw, ChevronUp, ChevronDown } from 'lucide-svelte';
   import { channelA, channelB } from '$lib/stores/channels';
   import {
     scriptStatus,
     nudgeScript,
+    profileAction,
     formatOffset,
     formatClock,
+    formatSpeed,
     SCRIPT_AXES,
     type ScriptAxisStatus
   } from '$lib/stores/scriptPlayer';
@@ -37,6 +39,10 @@
 
   let active = $derived(!!status && status.player !== 'off' && status.media !== null);
 
+  let profileDescription = $derived(
+    status?.profiles.find((p) => p.name === status?.activeProfile)?.description ?? ''
+  );
+
   let linkTone = $derived.by(() => {
     if (!status) return 'bg-muted-foreground';
     if (status.link === 'connected') return status.stale ? 'bg-amber-500' : 'bg-green-500';
@@ -53,6 +59,9 @@
     if (status.link === 'error') return `${name}: not connected`;
     return name;
   });
+
+  const btn = 'p-0.5 rounded hover:bg-muted';
+  const label = 'text-[10px] uppercase tracking-wide text-muted-foreground';
 </script>
 
 {#if status && status.player !== 'off'}
@@ -66,31 +75,52 @@
         {active ? status.media : 'Nothing playing'}
       </span>
       {#if active}
-        <span class="shrink-0 font-mono text-muted-foreground">
+        <span class="shrink-0 font-mono text-muted-foreground" title="Position (inferred between player updates) / length">
           {formatClock(status.positionMs)} / {formatClock(status.durationMs)}
         </span>
         {#if !status.playing}
           <span class="shrink-0 text-muted-foreground">paused</span>
         {/if}
         {#if status.rate !== 1}
-          <span class="shrink-0 font-mono text-muted-foreground">{status.rate.toFixed(2)}x</span>
+          <span class="shrink-0 font-mono text-muted-foreground" title="Playback rate">{status.rate.toFixed(2)}x</span>
         {/if}
       {/if}
       <span class="ml-auto flex items-center gap-1.5 shrink-0" title={status.linkDetail ?? ''}>
         <span class="h-2 w-2 rounded-full {linkTone}"></span>
         <span class="text-muted-foreground">{linkText}</span>
       </span>
+    </div>
+
+    <div class="flex items-center gap-2 min-w-0 flex-wrap">
+      {#if status.profiles.length > 0}
+        <label class="flex items-center gap-1 shrink-0" title={profileDescription}>
+          <span class={label}>Profile</span>
+          <select
+            data-testid="now-playing-profile"
+            class="px-1.5 py-0.5 text-xs bg-muted rounded border border-border"
+            value={status.activeProfile}
+            onchange={(e) => profileAction('select', (e.currentTarget as HTMLSelectElement).value)}
+          >
+            {#each status.profiles as p (p.name)}
+              <option value={p.name} title={p.description}>{p.name}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
       {#if active}
-        <span class="flex items-center gap-0.5 shrink-0 pl-2 border-l border-border">
-          <span class="text-muted-foreground mr-1">Offset</span>
-          <button class="p-0.5 rounded hover:bg-muted" title="Global offset earlier" onclick={() => nudgeScript('global', 'offset', 'down')}>
+        <span
+          class="ml-auto flex items-center gap-0.5 shrink-0"
+          title="Global time offset: shifts every script. Plus plays the scripts later, minus earlier."
+        >
+          <span class="{label} mr-1">Global offset</span>
+          <button class={btn} title="Global offset earlier (scripts play sooner)" onclick={() => nudgeScript('global', 'offset', 'down')}>
             <Minus class="h-3 w-3" />
           </button>
           <span class="font-mono w-14 text-center">{formatOffset(status.globalOffsetMs)}</span>
-          <button class="p-0.5 rounded hover:bg-muted" title="Global offset later" onclick={() => nudgeScript('global', 'offset', 'up')}>
+          <button class={btn} title="Global offset later (scripts play later)" onclick={() => nudgeScript('global', 'offset', 'up')}>
             <Plus class="h-3 w-3" />
           </button>
-          <button class="p-0.5 rounded hover:bg-muted" title="Reset global offset" onclick={() => nudgeScript('global', 'offset', 'reset')}>
+          <button class={btn} title="Reset the global offset to 0" onclick={() => nudgeScript('global', 'offset', 'reset')}>
             <RotateCcw class="h-3 w-3" />
           </button>
         </span>
@@ -103,61 +133,98 @@
           {status.loadErrors.length} script{status.loadErrors.length === 1 ? '' : 's'} failed to load: {status.loadErrors[0]}
         </div>
       {/if}
+      {#if rows.length > 0}
+        <div class="flex items-center gap-2 {label}" aria-hidden="true">
+          <span class="w-6 shrink-0">Axis</span>
+          <span class="flex-1">Source</span>
+          <span class="w-[4.5rem] text-center">Pattern</span>
+          <span class="w-[4.75rem] text-center">Blend</span>
+          <span class="w-[4.75rem] text-center">Speed</span>
+          <span class="w-16"></span>
+          <span class="w-[6.5rem] text-center">Offset</span>
+        </div>
+      {/if}
       {#each rows as row (row.axis)}
         <div class="flex items-center gap-2 min-w-0 {row.linked ? '' : 'opacity-60'}" data-testid="now-playing-axis-{row.axis}">
           <span class="font-mono w-6 shrink-0">{row.axis}</span>
-          {#if row.owned && row.script}
-            <span class="shrink-0 rounded px-1.5 py-0.5 bg-primary/15 text-primary">Script</span>
-            <span class="truncate text-muted-foreground" title={row.script ?? ''}>{row.script}</span>
-          {:else if row.script}
-            <span class="shrink-0 rounded px-1.5 py-0.5 bg-muted text-muted-foreground">Script (idle)</span>
-            <span class="truncate text-muted-foreground" title={row.script}>{row.script}</span>
-          {:else if row.owned}
-            <span class="shrink-0 rounded px-1.5 py-0.5 bg-primary/15 text-primary">Pattern</span>
-          {:else}
-            <span class="shrink-0 rounded px-1.5 py-0.5 bg-muted text-muted-foreground">T-Code</span>
-            <span class="truncate text-muted-foreground">no script for this axis</span>
-          {/if}
-          {#if !row.linked}
-            <span class="shrink-0 text-muted-foreground">(no channel linked)</span>
-          {/if}
-          <span class="ml-auto flex items-center gap-0.5 shrink-0">
-            <!-- Pattern: shape, blend, speed -->
-            <button
-              class="px-1.5 py-0.5 rounded hover:bg-muted text-muted-foreground w-16 text-center"
-              title="{row.axis} pattern shape (click to cycle)"
-              onclick={() => nudgeScript(row.axis, 'pattern', 'up')}
-            >{PATTERN_LABEL[row.pattern]}</button>
-            <button class="p-0.5 rounded hover:bg-muted" title="{row.axis} less pattern" onclick={() => nudgeScript(row.axis, 'blend', 'down')}>
-              <Minus class="h-3 w-3" />
-            </button>
-            <span class="font-mono w-10 text-center {row.patternBlend > 0 ? 'text-primary' : ''}" title="Pattern blend">
-              {Math.round(row.patternBlend * 100)}%
+          <span class="flex-1 flex items-center gap-2 min-w-0">
+            {#if row.owned && row.script}
+              <span class="shrink-0 rounded px-1.5 py-0.5 bg-primary/15 text-primary" title="The script drives this axis; WebSocket T-Code for it is ignored">Script</span>
+              <span class="truncate text-muted-foreground" title={row.script ?? ''}>{row.script}</span>
+            {:else if row.script}
+              <span class="shrink-0 rounded px-1.5 py-0.5 bg-muted text-muted-foreground" title="A script is loaded but not driving (paused or not connected)">Script (idle)</span>
+              <span class="truncate text-muted-foreground" title={row.script}>{row.script}</span>
+            {:else if row.owned}
+              <span class="shrink-0 rounded px-1.5 py-0.5 bg-primary/15 text-primary" title="No script for this axis: the pattern alone drives it, scaled by the blend">Pattern</span>
+            {:else}
+              <span class="shrink-0 rounded px-1.5 py-0.5 bg-muted text-muted-foreground" title="WebSocket T-Code still drives this axis">T-Code</span>
+              <span class="truncate text-muted-foreground">no script for this axis</span>
+            {/if}
+            {#if !row.linked}
+              <span class="shrink-0 text-muted-foreground" title="No channel parameter is linked to this axis, so it has no effect">(no channel linked)</span>
+            {/if}
+          </span>
+
+          <!-- Pattern shape: up/down cycles through the shapes -->
+          <span class="flex items-center shrink-0 w-[4.5rem]" title="{row.axis} pattern shape. Up and down cycle through sine, triangle, saw and square.">
+            <span class="w-12 text-center">{PATTERN_LABEL[row.pattern]}</span>
+            <span class="flex flex-col">
+              <button class="rounded hover:bg-muted leading-none" title="{row.axis}: next pattern shape" aria-label="{row.axis} next pattern" onclick={() => nudgeScript(row.axis, 'pattern', 'up')}>
+                <ChevronUp class="h-3 w-3" />
+              </button>
+              <button class="rounded hover:bg-muted leading-none" title="{row.axis}: previous pattern shape" aria-label="{row.axis} previous pattern" onclick={() => nudgeScript(row.axis, 'pattern', 'down')}>
+                <ChevronDown class="h-3 w-3" />
+              </button>
             </span>
-            <button class="p-0.5 rounded hover:bg-muted" title="{row.axis} more pattern" onclick={() => nudgeScript(row.axis, 'blend', 'up')}>
-              <Plus class="h-3 w-3" />
+          </span>
+
+          <!-- Blend: how much of the pattern is mixed into the script -->
+          <span class="flex items-center shrink-0 w-[4.75rem]" title="{row.axis} pattern blend. 0% is the script alone, 100% is the pattern alone.">
+            <span class="font-mono w-10 text-center {row.patternBlend > 0 ? 'text-primary' : ''}">{Math.round(row.patternBlend * 100)}%</span>
+            <span class="flex flex-col">
+              <button class="rounded hover:bg-muted leading-none" title="{row.axis}: more pattern" aria-label="{row.axis} blend up" onclick={() => nudgeScript(row.axis, 'blend', 'up')}>
+                <ChevronUp class="h-3 w-3" />
+              </button>
+              <button class="rounded hover:bg-muted leading-none" title="{row.axis}: less pattern" aria-label="{row.axis} blend down" onclick={() => nudgeScript(row.axis, 'blend', 'down')}>
+                <ChevronDown class="h-3 w-3" />
+              </button>
+            </span>
+            <button class={btn} title="{row.axis}: blend back to 0% (script only)" aria-label="{row.axis} reset blend" onclick={() => nudgeScript(row.axis, 'blend', 'reset')}>
+              <RotateCcw class="h-3 w-3" />
             </button>
-            <button class="p-0.5 rounded hover:bg-muted" title="{row.axis} pattern slower" onclick={() => nudgeScript(row.axis, 'speed', 'down')}>
-              <Minus class="h-3 w-3" />
-            </button>
-            <span class="font-mono w-12 text-center" title="Pattern speed (cycles per second)">{row.patternSpeedHz.toFixed(2)}Hz</span>
-            <button class="p-0.5 rounded hover:bg-muted" title="{row.axis} pattern faster" onclick={() => nudgeScript(row.axis, 'speed', 'up')}>
-              <Plus class="h-3 w-3" />
-            </button>
-            <span class="w-2 border-r border-border h-4 mr-1"></span>
+          </span>
+
+          <!-- Speed: MFP-style multiplier, 1x = one cycle every 4 s -->
+          <span class="flex items-center shrink-0 w-[4.75rem]" title="{row.axis} pattern speed, as in MultiFunPlayer: 1x is one cycle every 4 s, 16x is 4 cycles a second.">
+            <span class="font-mono w-10 text-center">{formatSpeed(row.patternSpeed)}</span>
+            <span class="flex flex-col">
+              <button class="rounded hover:bg-muted leading-none" title="{row.axis}: pattern faster" aria-label="{row.axis} speed up" onclick={() => nudgeScript(row.axis, 'speed', 'up')}>
+                <ChevronUp class="h-3 w-3" />
+              </button>
+              <button class="rounded hover:bg-muted leading-none" title="{row.axis}: pattern slower" aria-label="{row.axis} speed down" onclick={() => nudgeScript(row.axis, 'speed', 'down')}>
+                <ChevronDown class="h-3 w-3" />
+              </button>
+            </span>
+          </span>
+
+          <span class="w-16 shrink-0">
             {#if row.value !== null}
-              <span class="w-16 h-1.5 rounded bg-muted overflow-hidden mr-2" title="Script output">
+              <span class="block w-16 h-1.5 rounded bg-muted overflow-hidden" title="{row.axis} output now: {Math.round(row.value * 100)}%">
                 <span class="block h-full bg-primary" style="width: {Math.round(row.value * 100)}%"></span>
               </span>
             {/if}
-            <button class="p-0.5 rounded hover:bg-muted" title="{row.axis} offset earlier" onclick={() => nudgeScript(row.axis, 'offset', 'down')}>
+          </span>
+
+          <!-- Time offset for this axis -->
+          <span class="flex items-center gap-0.5 shrink-0 w-[6.5rem]" title="{row.axis} time offset, added to the global offset. Plus plays this axis's script later, minus earlier.">
+            <button class={btn} title="{row.axis} offset earlier (script plays sooner)" aria-label="{row.axis} offset earlier" onclick={() => nudgeScript(row.axis, 'offset', 'down')}>
               <Minus class="h-3 w-3" />
             </button>
-            <span class="font-mono w-14 text-center">{formatOffset(row.offsetMs)}</span>
-            <button class="p-0.5 rounded hover:bg-muted" title="{row.axis} offset later" onclick={() => nudgeScript(row.axis, 'offset', 'up')}>
+            <span class="font-mono w-12 text-center">{formatOffset(row.offsetMs)}</span>
+            <button class={btn} title="{row.axis} offset later (script plays later)" aria-label="{row.axis} offset later" onclick={() => nudgeScript(row.axis, 'offset', 'up')}>
               <Plus class="h-3 w-3" />
             </button>
-            <button class="p-0.5 rounded hover:bg-muted" title="Reset {row.axis} offset" onclick={() => nudgeScript(row.axis, 'offset', 'reset')}>
+            <button class={btn} title="Reset the {row.axis} offset to 0" aria-label="{row.axis} reset offset" onclick={() => nudgeScript(row.axis, 'offset', 'reset')}>
               <RotateCcw class="h-3 w-3" />
             </button>
           </span>
