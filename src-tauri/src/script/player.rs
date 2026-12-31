@@ -15,7 +15,7 @@
 //!   the last written value while paused (the no-input setting does not
 //!   apply to it), exactly as when MFP pauses.
 //! - **Ease-in:** after a seek, a large discrete jump (offset moved by more
-//!   than [`SEEK_THRESHOLD_MS`], or a reset), or when output restarts after
+//!   than [`OFFSET_JUMP_MS`], or a reset), or when output restarts after
 //!   more than [`RESUME_GAP_MS`] without a write, the output moves over
 //!   `ease_ms` with a smoothstep from where the axis is (the last written
 //!   value, or the input bus's held value after a gap) to the live script.
@@ -37,7 +37,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::ownership;
 use super::pattern::{self, Oscillator, PatternKind};
 use super::sampler::Sampler;
-use super::source::SEEK_THRESHOLD_MS;
+/// An offset change bigger than this (ms) is a discrete jump and eases.
+pub const OFFSET_JUMP_MS: f64 = 1500.0;
 
 /// Longer than this without a write and the output restarts with an ease
 /// from the axis's held value.
@@ -150,7 +151,7 @@ impl AxisDriver {
         }
         let offset = inp.global_offset_ms + inp.axis_offset_ms;
         if let Some(prev) = self.last_offset_ms {
-            if (offset - prev).abs() > SEEK_THRESHOLD_MS {
+            if (offset - prev).abs() > OFFSET_JUMP_MS {
                 self.pending_seek = true;
             }
         }
