@@ -444,6 +444,41 @@ impl ResolvedSample {
 /// a fresh runtime) re-seeds with `initial_state()` so the resolver
 /// never indexes past the slice. Callers don't have to remember to
 /// re-init.
+/// Display only: what a delayed link would read with no delay, i.e. the
+/// bus at `now` through the same staleness, midpoint and curve as
+/// `resolve_link_at_time`. `None` unless the link is Linked with a delay,
+/// and `None` when it has transforms: they are stateful, and running them
+/// a second time per tick would corrupt the state the device output uses.
+/// Mutates nothing.
+pub fn preview_undelayed(
+    cfg: &ParameterLinkConfig,
+    bus: crate::input_bus::InputBusSnapshot<'_>,
+    no_input_behavior: &NoInputBehavior,
+    now_ms: u64,
+    no_input_decay_ms: u32,
+) -> Option<f64> {
+    if cfg.source_type != ParameterSourceType::Linked
+        || cfg.delay_ms.unwrap_or(0) == 0
+        || !cfg.transforms.is_empty()
+    {
+        return None;
+    }
+    let raw = match cfg.source_axis.as_deref().and_then(|a| bus.get(a)) {
+        Some(state) if state.has_data => {
+            let age_ms = now_ms.saturating_sub(state.timestamp);
+            if age_ms > STALENESS_THRESHOLD_MS {
+                handle_no_input(no_input_behavior, cfg, state, age_ms, no_input_decay_ms)
+            } else {
+                state.value_at(now_ms).unwrap_or(state.value)
+            }
+        }
+        _ => handle_no_input_no_state(no_input_behavior, cfg),
+    };
+    let midpoint_value = if cfg.midpoint.unwrap_or(false) { apply_midpoint(raw) } else { raw };
+    let curved = apply_curve(midpoint_value, &cfg.curve, cfg.curve_strength.unwrap_or(2.0));
+    Some(curved.clamp(0.0, 1.0))
+}
+
 pub fn resolve_link_at_time(
     cfg: &ParameterLinkConfig,
     runtime: &mut ParameterLinkRuntime,

@@ -9,12 +9,8 @@ use serde::Serialize;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use super::clock::MediaClock;
+use super::clock::{MediaClock, Observed, ReportModel};
 
-/// A report this far (media ms) from the running estimate is a seek, not
-/// drift. Above DeoVR's ~1 s report cadence so ordinary jitter on that
-/// transport never reads as a seek.
-pub const SEEK_THRESHOLD_MS: f64 = 1500.0;
 
 /// Monotonic milliseconds since process start.
 pub fn now_ms() -> f64 {
@@ -55,12 +51,12 @@ pub struct SourceState {
 }
 
 impl SourceState {
-    pub fn new(now: f64, max_extrapolation_ms: f64) -> Self {
+    pub fn new(now: f64, max_extrapolation_ms: f64, model: ReportModel) -> Self {
         Self {
             link: LinkState::Off,
             detail: None,
             media: None,
-            clock: MediaClock::new(now, max_extrapolation_ms),
+            clock: MediaClock::new(now, max_extrapolation_ms, model),
             media_epoch: 0,
             seek_epoch: 0,
         }
@@ -86,27 +82,25 @@ impl SourceState {
             self.media = Some(r.media.clone());
             self.media_epoch += 1;
             let cap = self.clock_cap();
-            self.clock = MediaClock::new(now, cap);
-        } else if self.clock.report_age_ms(now).is_some() {
-            let estimate = self.clock.position_ms(now);
-            if (r.position_s * 1000.0 - estimate).abs() > SEEK_THRESHOLD_MS {
-                self.seek_epoch += 1;
-            }
+            let model = self.clock.model();
+            self.clock = MediaClock::new(now, cap, model);
         }
+        // A play/pause or rate change lets the report move the estimate at
+        // once; ordinary reports only constrain it (see `clock.rs`).
+        let mut snap = false;
         if let Some(rate) = r.rate {
             if rate > 0.0 {
-                self.clock.set_rate(rate, now);
+                snap |= self.clock.set_rate(rate, now);
             }
         }
         if r.duration_s.is_some() {
             self.clock.set_duration(r.duration_s);
         }
-        // Order matters: set_playing re-anchors on the estimate, so it runs
-        // before the report or the report would be overwritten.
-        self.clock.set_playing(r.playing, now);
-        self.clock.report_position(r.position_s, now);
+        snap |= self.clock.set_playing(r.playing, now);
+        if self.clock.observe(r.position_s, now, snap) == Observed::Seek && same_media {
+            self.seek_epoch += 1;
+        }
     }
-
     fn clock_cap(&self) -> f64 {
         self.clock.max_extrapolation_ms()
     }
@@ -122,19 +116,19 @@ mod tests {
 
     #[test]
     fn media_change_bumps_media_epoch_and_resets_clock() {
-        let mut s = SourceState::new(0.0, 500.0);
+        let mut s = SourceState::new(0.0, 2000.0, ReportModel::Quantized);
         s.apply(&report("a.mp4", 100.0, true), 0.0);
         assert_eq!(s.media_epoch, 1);
         s.apply(&report("b.mp4", 3.0, true), 100.0);
         assert_eq!(s.media_epoch, 2);
         assert_eq!(s.seek_epoch, 0, "a media change is not a seek");
         assert_eq!(s.clock.position_ms(100.0), 3000.0);
-        assert_eq!(s.clock_cap(), 500.0, "new clock keeps the configured cap");
+        assert_eq!(s.clock_cap(), 2000.0, "new clock keeps the configured cap");
     }
 
     #[test]
     fn a_jump_is_a_seek_but_steady_reports_are_not() {
-        let mut s = SourceState::new(0.0, 500.0);
+        let mut s = SourceState::new(0.0, 2000.0, ReportModel::Quantized);
         s.apply(&report("a.mp4", 10.0, true), 0.0);
         for k in 1..20 {
             let t = k as f64 * 200.0;
@@ -149,7 +143,7 @@ mod tests {
 
     #[test]
     fn reset_media_stops_the_clock() {
-        let mut s = SourceState::new(0.0, 500.0);
+        let mut s = SourceState::new(0.0, 2000.0, ReportModel::Quantized);
         s.apply(&report("a.mp4", 10.0, true), 0.0);
         s.reset_media(100.0);
         assert!(s.media.is_none());

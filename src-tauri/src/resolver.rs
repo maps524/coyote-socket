@@ -62,6 +62,18 @@ pub struct ResolvedSampleSnapshot {
     /// hides the position dot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_axis: Option<String>,
+    /// Display only: the four 25 ms slot values (normalized like
+    /// `normalized_pre_range`) the device was sent this tick, oldest first,
+    /// covering `[timestamp - 100, timestamp)`. The UI plays them back on
+    /// the clock so the marker moves at 40 Hz. Absent when the device gets
+    /// one value per tick (then `normalized_pre_range` is that value).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slots: Option<[f64; 4]>,
+    /// Display only: the value with no input delay (see
+    /// `modulation::preview_undelayed`), for the ghost marker. Absent when
+    /// the parameter has no delay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undelayed: Option<f64>,
 }
 
 impl ResolvedSampleSnapshot {
@@ -77,7 +89,23 @@ impl ResolvedSampleSnapshot {
             device_value: sample.device_value,
             target_time_ms: sample.target_time_ms,
             source_axis: sample.source_axis,
+            slots: None,
+            undelayed: None,
         }
+    }
+}
+
+/// Display only: the intensity the device is sent in each 25 ms slot of a
+/// tick, normalized 0..1 pre-range (the same scale as
+/// `normalized_pre_range`). On V2 Sustained the channel strength is the
+/// 200 ms peak-hold, so every slot shows it; elsewhere the slots are the
+/// engine's per-slot window (`raw_values`).
+pub fn sent_intensity_slots(wf: &WaveformData, engine: ProcessingEngineType) -> [f64; 4] {
+    let n = |v: u8| (v as f64 / INTENSITY_DEVICE_MAX).clamp(0.0, 1.0);
+    if engine == ProcessingEngineType::V2Sustained {
+        [n(wf.intensity); 4]
+    } else {
+        wf.raw_values.map(n)
     }
 }
 
@@ -278,12 +306,25 @@ pub(crate) fn build_channel_snapshot(
         }
     };
 
-    let snapshot = ChannelResolvedSnapshot {
+    // Display-only extras (nothing below feeds `params`).
+    let preview = |cfg| {
+        crate::modulation::preview_undelayed(cfg, bus, no_input_behavior, now, decay_ms)
+    };
+    let freq_slots = ch.last_frequency_slot_norms.take();
+    let mut snapshot = ChannelResolvedSnapshot {
         frequency: ResolvedSampleSnapshot::from_sample(freq_sample),
         frequency_balance: ResolvedSampleSnapshot::from_sample(freq_bal_sample),
         intensity_balance: ResolvedSampleSnapshot::from_sample(int_bal_sample),
         intensity: ResolvedSampleSnapshot::from_sample(intensity_sample),
     };
+    // V3 sends all four frequency slots; V2 sends the scalar (the last one).
+    if engine == ProcessingEngineType::V3Predictive {
+        snapshot.frequency.slots = freq_slots;
+    }
+    snapshot.frequency.undelayed = preview(&ch.config.frequency);
+    snapshot.frequency_balance.undelayed = preview(&ch.config.frequency_balance);
+    snapshot.intensity_balance.undelayed = preview(&ch.config.intensity_balance);
+    snapshot.intensity.undelayed = preview(&ch.config.intensity);
 
     let params = ResolvedChannelParams {
         frequency: freq_device.clamp(1.0, 200.0),
@@ -340,6 +381,7 @@ pub(crate) fn resolve_slot_frequencies(
     use crate::modulation::resolve_link_at_time;
 
     let mut out = [0.0f64; 4];
+    let mut norms = [0.0f64; 4];
     for i in 0..4 {
         let target = window_start + (i as u64) * 25;
         let sample = resolve_link_at_time(
@@ -352,6 +394,7 @@ pub(crate) fn resolve_slot_frequencies(
             target,
         );
         out[i] = sample.device_value.clamp(1.0, 200.0);
+        norms[i] = sample.normalized_pre_range;
         // The latest sub-slot (closest to `now`) is authoritative for
         // the telemetry snapshot and the V2 scalar frequency. Stash it
         // so `build_channel_snapshot` consumes it instead of calling
@@ -361,6 +404,7 @@ pub(crate) fn resolve_slot_frequencies(
             ch.last_frequency_sample = Some(sample);
         }
     }
+    ch.last_frequency_slot_norms = Some(norms);
     out
 }
 
@@ -663,6 +707,8 @@ mod tests {
             device_value: 100.0,
             target_time_ms: 1_000,
             source_axis: Some("L0".into()),
+            slots: None,
+            undelayed: None,
         };
         let json = serde_json::to_string(&snap).unwrap();
         for k in [
@@ -732,8 +778,60 @@ mod tests {
             device_value: 100.0,
             target_time_ms: 1_000,
             source_axis: None,
+            slots: None,
+            undelayed: None,
         };
         let json = serde_json::to_string(&snap).unwrap();
         assert!(!json.contains("source_axis"), "static snapshot must omit source_axis: {}", json);
+    }
+
+    #[test]
+    fn sent_intensity_slots_show_the_window_or_the_sustained_peak() {
+        let mut wf = crate::processing::WaveformData::from_values([20, 40, 100, 60]);
+        let s = sent_intensity_slots(&wf, ProcessingEngineType::V2Balanced);
+        assert_eq!(s, [0.1, 0.2, 0.5, 0.3], "the downsampled window, per slot");
+        // Sustained: the strength sent is the peak-hold, whatever the window.
+        wf.intensity = 150;
+        let s = sent_intensity_slots(&wf, ProcessingEngineType::V2Sustained);
+        assert_eq!(s, [0.75; 4]);
+    }
+
+    #[test]
+    fn undelayed_ghost_reads_now_and_only_for_delayed_untransformed_links() {
+        let mut bus = InputBus::new();
+        bus.update("L0", 0.2, 1_000, None);
+        bus.update("L0", 0.8, 1_900, None);
+        let mut cfg = ParameterLinkConfig::linked_source("L0", 0.0, 200.0, CurveType::Linear);
+        let nib = NoInputBehavior::Hold;
+        assert_eq!(crate::modulation::preview_undelayed(&cfg, &bus, &nib, 2_000, 1000), None, "no delay, no ghost");
+        cfg.delay_ms = Some(500);
+        let ghost = crate::modulation::preview_undelayed(&cfg, &bus, &nib, 2_000, 1000).unwrap();
+        assert!((ghost - 0.8).abs() < 1e-9, "ghost is the bus now: {ghost}");
+        let mut ch = Channel::new(ChannelId::A);
+        ch.link_runtime.frequency_balance = ParameterLinkRuntime::for_config(&cfg);
+        ch.config.frequency_balance = cfg.clone();
+        let (params, snap) =
+            build_channel_snapshot(&mut ch, &bus, &nib, 1000, ProcessingEngineType::V2Balanced, 2_000);
+        assert!((snap.frequency_balance.undelayed.unwrap() - 0.8).abs() < 1e-9);
+        assert!(snap.frequency_balance.normalized_pre_range < 0.8, "the main marker stays delayed");
+        let delayed_device = snap.frequency_balance.device_value.clamp(0.0, 255.0) as u8;
+        assert_eq!(params.freq_balance, delayed_device, "the ghost never reaches the device params");
+        cfg.transforms = vec![TransformConfig::Smooth { time_constant_ms: 100.0 }];
+        assert_eq!(crate::modulation::preview_undelayed(&cfg, &bus, &nib, 2_000, 1000), None, "transforms: no ghost");
+    }
+
+    #[test]
+    fn frequency_slots_are_sent_on_v3_only() {
+        let bus = InputBus::new();
+        let nib = NoInputBehavior::Hold;
+        let mut ch = Channel::new(ChannelId::A);
+        resolve_slot_frequencies(&mut ch, &bus, &nib, 1000, 1_000, 900);
+        let (_, snap) = build_channel_snapshot(&mut ch, &bus, &nib, 1000, ProcessingEngineType::V3Predictive, 1_000);
+        assert!(snap.frequency.slots.is_some());
+        resolve_slot_frequencies(&mut ch, &bus, &nib, 1000, 1_000, 900);
+        let (_, snap) = build_channel_snapshot(&mut ch, &bus, &nib, 1000, ProcessingEngineType::V2Balanced, 1_000);
+        assert!(snap.frequency.slots.is_none(), "V2 sends one scalar frequency");
+        let json = serde_json::to_string(&snap.frequency).unwrap();
+        assert!(!json.contains("slots") && !json.contains("undelayed"), "absent extras stay off the wire: {json}");
     }
 }

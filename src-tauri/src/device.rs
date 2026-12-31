@@ -261,8 +261,14 @@ async fn send_device_update() -> Result<(), String> {
     // runs through the resolver; intensity is sourced from the bp-path stash
     // for `bp:` links and synthesized from the engine output / static value
     // otherwise.
-    let ((params_a, params_b), (resolved_a, resolved_b)) =
+    let ((params_a, params_b), (mut resolved_a, mut resolved_b)) =
         get_resolved_channel_params().await;
+    // Display only: let the intensity marker show the per-slot strength the
+    // device is sent this tick (the window, or the Sustained peak-hold).
+    resolved_a.intensity.slots =
+        Some(crate::resolver::sent_intensity_slots(&waveform_a, engine_type));
+    resolved_b.intensity.slots =
+        Some(crate::resolver::sent_intensity_slots(&waveform_b, engine_type));
 
     // V2 path uses the scalar `params_a/b.frequency` directly via
     // `freq_to_v2_xy`; V3 uses the per-slot arrays computed above. No need

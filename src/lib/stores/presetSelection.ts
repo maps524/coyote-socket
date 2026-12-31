@@ -7,6 +7,7 @@
  */
 
 import { writable } from 'svelte/store';
+import { invoke } from '@tauri-apps/api/core';
 import type { PresetEcosystem } from '$lib/types/settings';
 
 interface PresetSelectionState {
@@ -46,6 +47,31 @@ presetSelection.subscribe(state => {
 
 export const presetSelectionStore = presetSelection;
 
+/** Save the choice in settings.json so it survives a restart (sessionStorage
+ *  only survives HMR and reloads). */
+function persist(ecosystem: PresetEcosystem, name: string) {
+  invoke('set_selected_preset', { ecosystem, name }).catch((e) =>
+    console.warn('[Presets] Failed to remember selection:', e)
+  );
+}
+
+/**
+ * Startup: adopt the selection saved in settings for any ecosystem the
+ * session has no selection for (a fresh launch). Call before the selection
+ * is validated against the loaded presets.
+ */
+export async function restoreSavedSelection(): Promise<void> {
+  try {
+    const saved = await invoke<Record<string, string>>('get_selected_presets');
+    presetSelection.update(state => ({
+      tcode: state.tcode || saved.tcode || '',
+      buttplug: state.buttplug || saved.buttplug || ''
+    }));
+  } catch (e) {
+    console.warn('[Presets] Failed to load the saved selection:', e);
+  }
+}
+
 /**
  * Set the selected preset for a specific ecosystem
  */
@@ -54,6 +80,7 @@ export function setSelectedPreset(ecosystem: PresetEcosystem, presetName: string
     ...state,
     [ecosystem]: presetName
   }));
+  persist(ecosystem, presetName);
 }
 
 /**
@@ -76,4 +103,5 @@ export function clearSelectedPreset(ecosystem: PresetEcosystem) {
     ...state,
     [ecosystem]: ''
   }));
+  persist(ecosystem, '');
 }

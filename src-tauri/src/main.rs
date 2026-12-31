@@ -923,6 +923,7 @@ async fn save_shortcuts(
     cycle_preset: Option<String>,
     cycle_preset_forward: Option<String>,
     cycle_preset_back: Option<String>,
+    extra: Option<std::collections::BTreeMap<String, String>>,
 ) -> Result<String, String> {
     let shortcuts = KeyboardShortcuts {
         channel_a_freq_up,
@@ -947,6 +948,8 @@ async fn save_shortcuts(
         cycle_preset: cycle_preset.unwrap_or_default(),
         cycle_preset_forward: cycle_preset_forward.unwrap_or_default(),
         cycle_preset_back: cycle_preset_back.unwrap_or_default(),
+        // Parameterized actions (script player, profiles); empty keys dropped.
+        extra: extra.unwrap_or_default().into_iter().filter(|(_, v)| !v.is_empty()).collect(),
     };
     settings::update_shortcuts(shortcuts).await?;
     Ok("Shortcuts saved".to_string())
@@ -1129,6 +1132,17 @@ async fn toggle_output_paused() -> Result<bool, String> {
 // Preset Commands
 // ============================================================================
 
+/// Last selected preset per ecosystem, so the selector restores at startup.
+#[tauri::command]
+async fn get_selected_presets() -> Result<std::collections::BTreeMap<String, String>, String> {
+    Ok(settings::get_settings().await.selected_presets)
+}
+
+#[tauri::command]
+async fn set_selected_preset(ecosystem: String, name: String) -> Result<(), String> {
+    settings::set_selected_preset(ecosystem, name).await
+}
+
 #[tauri::command]
 async fn get_presets() -> Result<Vec<ChannelPreset>, String> {
     Ok(settings::get_presets().await)
@@ -1308,6 +1322,8 @@ fn main() {
             toggle_output_paused,
             // Preset commands
             get_presets,
+            get_selected_presets,
+            set_selected_preset,
             save_preset,
             delete_preset,
             rename_preset,
@@ -1324,9 +1340,13 @@ fn main() {
             script::script_save_settings,
             script::script_get_status,
             script::script_nudge,
+            script::script_set_axis,
+            script::script_preset,
+            script::script_profile,
             script::script_scan_folders,
             script::script_rescan,
-            script::script_test_connection
+            script::script_test_connection,
+            script::script_set_trace_height
         ])
         .setup(|app| {
             // Initialize the ring buffer logger

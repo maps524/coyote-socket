@@ -295,7 +295,7 @@ mod tests {
     async fn dropping_serve_closes_the_write_half() {
         let (client, mut peer) = tokio::io::duplex(64);
         let (r, w) = tokio::io::split(client);
-        let state = Arc::new(Mutex::new(SourceState::new(0.0, 500.0)));
+        let state = Arc::new(Mutex::new(SourceState::new(0.0, 2000.0, crate::script::clock::ReportModel::Precise { tolerance_ms: 60.0 })));
         let fut = serve_halves(r, w, &state);
         // Run it briefly, then drop it.
         let _ = tokio::time::timeout(Duration::from_millis(50), fut).await;

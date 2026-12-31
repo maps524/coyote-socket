@@ -11,7 +11,7 @@
   import InputStatusPill from './lib/components/InputStatusPill.svelte';
   import GamepadStatusPill from './lib/components/GamepadStatusPill.svelte';
   import { startGamepadStatusSync, stopGamepadStatusSync } from '$lib/stores/gamepadStatus';
-  import { startScriptPlayerSync, stopScriptPlayerSync } from '$lib/stores/scriptPlayer';
+  import { startScriptPlayerSync, stopScriptPlayerSync, nudgeScript, profileAction, scriptSettings, SCRIPT_AXES } from '$lib/stores/scriptPlayer';
   import NowPlaying from './lib/components/NowPlaying.svelte';
   import ScriptsTab from './lib/components/settings/ScriptsTab.svelte';
   import OutputStatusPill from './lib/components/OutputStatusPill.svelte';
@@ -40,7 +40,7 @@
     type FullAppState
   } from './lib/stores/stateSync.js';
   import { currentInputSource } from './lib/stores/inputSource.js';
-  import { presetSelectionStore, setSelectedPreset, clearSelectedPreset } from './lib/stores/presetSelection.js';
+  import { presetSelectionStore, setSelectedPreset, clearSelectedPreset, restoreSavedSelection } from './lib/stores/presetSelection.js';
   import type { AppSettings, ChannelPreset, ChannelSettings, ChordPart, GamepadBinding, GamepadBindings, PresetEcosystem } from './lib/types/settings';
   import type { NoInputBehavior } from './lib/types/modulation';
   import { coyoteService } from './lib/services/CoyoteService.js';
@@ -99,6 +99,9 @@
     cyclePresetForward: '',
     cyclePresetBack: ''
   });
+  // The fixed shortcut fields. Any other key on `shortcuts` is a
+  // parameterized action (script player, profiles) saved as `extra`.
+  const FIXED_SHORTCUT_KEYS = new Set(Object.keys(shortcuts));
 
   // Gamepad bindings (orthogonal to keyboard shortcuts). Each action may have
   // at most one gamepad binding. Loaded from backend on mount, saved on change.
@@ -201,6 +204,74 @@
 
   function cancelRebind() {
     rebindCapture = null;
+  }
+
+  // Script player actions are parameterized by target (`global` or an axis):
+  // `scriptOffsetUp:R2`, `patternBlendDown:L0`, ... Generated rather than
+  // listed so every axis gets the same set. Hold-repeat and stick magnitude
+  // work as for any other action.
+  const SCRIPT_ACTION_RE = /^(scriptOffset|patternBlend|patternSpeed|patternShape)(Up|Down|Reset):(.+)$/;
+  const SCRIPT_FIELD: Record<string, string> = {
+    scriptOffset: 'offset',
+    patternBlend: 'blend',
+    patternSpeed: 'speed',
+    patternShape: 'pattern'
+  };
+
+  function scriptActionRowsFor(target: string): { action: string; label: string; group: 'script'; target: string }[] {
+    const name = target === 'global' ? 'Global' : target;
+    const rows = [
+      { action: `scriptOffsetUp:${target}`, label: `${name} Offset Later` },
+      { action: `scriptOffsetDown:${target}`, label: `${name} Offset Earlier` },
+      { action: `scriptOffsetReset:${target}`, label: `${name} Offset Reset` }
+    ];
+    if (target !== 'global') {
+      rows.push(
+        { action: `patternBlendUp:${target}`, label: `${name} Pattern Blend Up` },
+        { action: `patternBlendDown:${target}`, label: `${name} Pattern Blend Down` },
+        { action: `patternBlendReset:${target}`, label: `${name} Pattern Blend Reset` },
+        { action: `patternSpeedUp:${target}`, label: `${name} Pattern Speed Up` },
+        { action: `patternSpeedDown:${target}`, label: `${name} Pattern Speed Down` },
+        { action: `patternSpeedReset:${target}`, label: `${name} Pattern Speed Reset` },
+        { action: `patternShapeUp:${target}`, label: `${name} Next Pattern Shape` }
+      );
+    }
+    return rows.map((r) => ({ ...r, group: 'script' as const, target }));
+  }
+
+  let showAllScriptAxes = $state(false);
+
+  /** Axes any channel parameter links to; the binding list shows these by default. */
+  let channelLinkedAxes = $derived.by(() => {
+    const set = new Set<string>();
+    for (const ch of [$channelA, $channelB]) {
+      for (const src of [ch.frequencySource, ch.frequencyBalanceSource, ch.intensityBalanceSource, ch.intensitySource]) {
+        if (src?.type === 'linked' && src.sourceAxis) set.add(src.sourceAxis.toUpperCase());
+      }
+    }
+    return set;
+  });
+
+  /** Profile switching actions: next, previous and one per profile. */
+  let profileActionRows = $derived([
+    { action: 'profileNext', label: 'Next Profile', group: 'script' as const, target: 'profile' },
+    { action: 'profilePrev', label: 'Previous Profile', group: 'script' as const, target: 'profile' },
+    ...($scriptSettings?.profiles ?? []).map((p, i) => ({
+      action: `profileSelect:${i + 1}`,
+      label: `Profile ${i + 1} (${p.name})`,
+      group: 'script' as const,
+      target: 'profile'
+    }))
+  ]);
+
+  let scriptActionRows = $derived([
+    ...profileActionRows,
+    ...scriptActionRowsFor('global'),
+    ...SCRIPT_AXES.filter((a) => showAllScriptAxes || channelLinkedAxes.has(a)).flatMap((a) => scriptActionRowsFor(a))
+  ]);
+
+  function bindingRowsFor(group: string): { action: string; label: string }[] {
+    return group === 'script' ? scriptActionRows : ACTION_ROWS.filter((r) => r.group === group);
   }
 
   function shortcutKeyFor(action: string): string | undefined {
@@ -474,6 +545,7 @@
     try {
       presets = await invoke<ChannelPreset[]>('get_presets');
       console.log('[Presets] Loaded', presets.length, 'presets');
+      await restoreSavedSelection();
 
       // If preset was restored from sessionStorage, initialize lastSavedPresetState
       // with the ORIGINAL preset values (not current channel values) for dirty tracking
@@ -956,7 +1028,10 @@
           toggleOutputPause: shortcuts.toggleOutputPause,
           cyclePreset: shortcuts.cyclePreset,
           cyclePresetForward: shortcuts.cyclePresetForward,
-          cyclePresetBack: shortcuts.cyclePresetBack
+          cyclePresetBack: shortcuts.cyclePresetBack,
+          extra: Object.fromEntries(
+            Object.entries(shortcuts as Record<string, string>).filter(([k, v]) => !FIXED_SHORTCUT_KEYS.has(k) && !!v)
+          )
         }).catch((e) => console.error('[Settings] Failed to save shortcuts:', e));
       }, 500);
     }
@@ -1058,6 +1133,19 @@
         // `selectPreset:<name>`. Resolve within the current ecosystem.
         if (action.startsWith('selectPreset:')) {
           handlePresetSelect(action.slice('selectPreset:'.length));
+        } else {
+          const sm = SCRIPT_ACTION_RE.exec(action);
+          const pm = /^profileSelect:(\d+)$/.exec(action);
+          if (sm) {
+            const op = sm[2] === 'Up' ? 'up' : sm[2] === 'Down' ? 'down' : 'reset';
+            nudgeScript(sm[3], SCRIPT_FIELD[sm[1]], op, m);
+          } else if (action === 'profileNext') {
+            profileAction('next');
+          } else if (action === 'profilePrev') {
+            profileAction('prev');
+          } else if (pm) {
+            profileAction('number', undefined, Number(pm[1]));
+          }
         }
         break;
     }
@@ -1179,6 +1267,18 @@
     for (const [bound, action] of map) {
       if (k === bound) { dispatchAction(action); return; }
     }
+    // Parameterized actions (script player, profiles). Fixed keys win.
+    for (const [action, bound] of Object.entries(shortcuts as Record<string, string>)) {
+      if (!bound || FIXED_SHORTCUT_KEYS.has(action)) continue;
+      if (k === bound) { dispatchAction(action); return; }
+    }
+  }
+
+  function setExtraShortcut(action: string, key: string) {
+    const next = { ...(shortcuts as Record<string, string>) };
+    if (key) next[action] = key;
+    else delete next[action];
+    shortcuts = next as typeof shortcuts;
   }
 
   async function toggleOutputPause() {
@@ -1855,7 +1955,7 @@
       </div>
 
       <!-- Script player: what is playing and which axes it drives -->
-      <NowPlaying />
+      <NowPlaying onOpenSettings={(tab) => { settingsTab = tab; settingsOpen = true; }} />
 
       <!-- Channel Controls -->
       <div class="grid grid-cols-2 gap-4">
@@ -2117,6 +2217,27 @@
               />
             </label>
           </div>
+
+          <div class="pt-2 border-t space-y-1" data-testid="script-shortcuts">
+            <h4 class="text-sm font-medium text-muted-foreground mb-1">Script Player</h4>
+            <label class="flex items-center gap-2 text-[10px] text-muted-foreground">
+              <input type="checkbox" bind:checked={showAllScriptAxes} />
+              Show every axis (otherwise only axes a channel links to)
+            </label>
+            {#each scriptActionRows as row (row.action)}
+              <label class="flex items-center justify-between text-xs">
+                <span>{row.label}</span>
+                <input
+                  type="text"
+                  value={(shortcuts as Record<string, string>)[row.action] ?? ''}
+                  oninput={(e) => setExtraShortcut(row.action, (e.currentTarget as HTMLInputElement).value)}
+                  class="w-12 px-2 py-1 text-center bg-muted rounded"
+                  maxlength="1"
+                  aria-label="{row.label} key"
+                />
+              </label>
+            {/each}
+          </div>
         </div>
       {:else if settingsTab === 'gamepad'}
         <div class="space-y-3">
@@ -2198,13 +2319,27 @@
             />
           </div>
 
-          {#each ['A', 'B', 'global'] as group}
+          {#each ['A', 'B', 'global', 'script'] as group}
             <div class="space-y-1">
               <h4 class="text-sm font-medium {group === 'A' ? 'text-primary' : group === 'B' ? 'text-secondary' : 'text-muted-foreground'}">
-                {group === 'A' ? 'Channel A' : group === 'B' ? 'Channel B' : 'Global'}
+                {group === 'A' ? 'Channel A' : group === 'B' ? 'Channel B' : group === 'script' ? 'Script Player' : 'Global'}
               </h4>
+              {#if group === 'script'}
+                <label class="flex items-center gap-2 text-[10px] text-muted-foreground">
+                  <input type="checkbox" bind:checked={showAllScriptAxes} />
+                  Show every axis (otherwise only axes a channel links to)
+                </label>
+                {#if ($scriptSettings?.bindingConflicts ?? []).length > 0}
+                  <div class="text-[10px] text-amber-500" data-testid="script-binding-conflicts">
+                    Not pre-mapped, because the combo was already in use:
+                    {#each $scriptSettings?.bindingConflicts ?? [] as conflict (conflict)}
+                      <div class="font-mono">{conflict}</div>
+                    {/each}
+                  </div>
+                {/if}
+              {/if}
               <div class="space-y-1">
-                {#each ACTION_ROWS.filter(r => r.group === group) as row}
+                {#each bindingRowsFor(group) as row (row.action)}
                   {@const binding = gamepadBindings[row.action]}
                   {@const capture = rebindCapture?.action === row.action && rebindCapture?.source === 'gamepad' ? rebindCapture : null}
                   {@const kbKey = shortcutKeyFor(row.action)}

@@ -165,6 +165,24 @@ impl Sampler {
             i = if i + 2 < n && t_ms < xs[i + 2] { i + 1 } else { self.search(t_ms) };
         }
         self.cursor = i;
+        self.eval(i, t_ms)
+    }
+
+    /// Position at `t_ms` without touching the cursor: for display-only
+    /// look-ahead reads, so they cannot perturb the playback cursor.
+    pub fn peek(&self, t_ms: f64) -> f64 {
+        let n = self.xs.len();
+        if !(t_ms > self.xs[0]) {
+            return self.ys[0];
+        }
+        if t_ms >= self.xs[n - 1] {
+            return self.ys[n - 1];
+        }
+        self.eval(self.search(t_ms), t_ms)
+    }
+
+    /// Interpolate inside segment `i` (`xs[i] <= t_ms < xs[i + 1]`).
+    fn eval(&self, i: usize, t_ms: f64) -> f64 {
         let (x0, y0, x1, y1) = (self.xs[i], self.ys[i], self.xs[i + 1], self.ys[i + 1]);
         let v = match self.kind {
             Interpolation::Linear => linear(x0, y0, x1, y1, t_ms),
@@ -315,6 +333,25 @@ mod tests {
         for q in queries {
             let mut fresh = Sampler::new(&script, Interpolation::Pchip).unwrap();
             assert_eq!(warm.sample(q), fresh.sample(q), "q={q}");
+        }
+    }
+
+    /// `peek` gives the same answer as `sample` and leaves the cursor
+    /// alone, so interleaving look-ahead reads with playback is harmless.
+    #[test]
+    fn peek_matches_sample_and_leaves_the_cursor() {
+        let pts: Vec<(f64, f64)> = (0..200).map(|i| (i as f64 * 37.0, ((i * 53) % 101) as f64)).collect();
+        let script = funscript_from_actions(&pts);
+        let mut s = Sampler::new(&script, Interpolation::Pchip).unwrap();
+        let mut t = -50.0;
+        while t < 7600.0 {
+            let before = s.cursor;
+            let ahead = s.peek(t + 1000.0);
+            assert_eq!(s.cursor, before, "peek must not move the cursor");
+            let mut fresh = Sampler::new(&script, Interpolation::Pchip).unwrap();
+            assert_eq!(ahead, fresh.sample(t + 1000.0), "t={t}");
+            s.sample(t);
+            t += 13.0;
         }
     }
 }

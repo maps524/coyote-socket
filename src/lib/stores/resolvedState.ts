@@ -1,7 +1,8 @@
 /**
  * Resolved State Store
  *
- * Subscribes to the backend `resolved-update` Tauri event (10Hz device tick)
+ * Subscribes to the backend `resolved-update` Tauri event (10Hz device tick,
+ * each carrying the tick's four 25 ms slots where the device gets four)
  * and exposes per-channel post-resolver snapshots for UI position indicators.
  * Replaces `inputPosition.ts` — the previous store mirrored raw axis values
  * and applied curves frontend-side; this one reads what the resolver actually
@@ -35,6 +36,13 @@ export interface ResolvedSampleSnapshot {
   device_value: number;          // device units (0-200 intensity, 1-200 Hz, ...)
   target_time_ms: number;        // now - delay_ms; lets UI align dots with delay
   source_axis?: string;          // absent => Static parameter
+  /** Display only: the four 25 ms slot values the device was sent this
+   *  tick (normalized like normalized_pre_range), oldest first. Absent when
+   *  the device gets one value per tick. */
+  slots?: [number, number, number, number];
+  /** Display only: the value with no input delay (ghost marker). Absent
+   *  when the parameter has no delay. */
+  undelayed?: number;
 }
 
 export interface ChannelResolvedSnapshot {
@@ -84,39 +92,73 @@ let isTracking = false;
 let unlistenFn: UnlistenFn | null = null;
 let animationFrameId: number | null = null;
 
-// Same coefficient as inputPosition's RAF smoothing — distance-to-target
-// roughly halves every 2 frames at ~60Hz, fast enough to keep up with 10Hz
-// arrivals while damping the step edges.
-const SMOOTHING = 0.4;
+/** Time constant of the marker ease (ms). Time-based, so the marker moves
+ *  the same at 60 and 144 Hz. Short next to the 25 ms slot spacing, so it
+ *  rounds the slot steps without lagging what was sent. */
+const EASE_TAU_MS = 20;
+/** Each tick carries four 25 ms slots covering the 100 ms before it. */
+const SLOT_MS = 25;
 
-function lerpSample(curr: ResolvedSampleSnapshot, target: ResolvedSampleSnapshot): ResolvedSampleSnapshot {
+/** performance.now() when the latest payload arrived. */
+let arrivedAt = 0;
+let lastFrame: number | null = null;
+
+/** The value the marker should show now: the slot being played back, or
+ *  the tick's single value. Slots play from arrival, one per 25 ms, so the
+ *  marker replays exactly what was sent, 100 ms behind. */
+function targetOf(sample: ResolvedSampleSnapshot, slot: number): number {
+  return sample.slots ? sample.slots[slot] : sample.normalized_pre_range;
+}
+
+function easeSample(
+  curr: ResolvedSampleSnapshot,
+  target: ResolvedSampleSnapshot,
+  slot: number,
+  k: number
+): ResolvedSampleSnapshot {
+  const goal = targetOf(target, slot);
+  const ease = (c: number, t: number) => c + (t - c) * k;
   return {
-    // Discrete fields pass through to the latest arrival; lerping a string
+    // Discrete fields pass through to the latest arrival; easing a string
     // axis name or a target_time_ms across frames would only blur them.
     target_time_ms: target.target_time_ms,
     source_axis: target.source_axis,
-    raw_input: curr.raw_input + (target.raw_input - curr.raw_input) * SMOOTHING,
-    normalized_pre_range:
-      curr.normalized_pre_range + (target.normalized_pre_range - curr.normalized_pre_range) * SMOOTHING,
-    device_value: curr.device_value + (target.device_value - curr.device_value) * SMOOTHING
+    slots: target.slots,
+    raw_input: ease(curr.raw_input, target.raw_input),
+    normalized_pre_range: ease(curr.normalized_pre_range, goal),
+    device_value: ease(curr.device_value, target.device_value),
+    // A ghost that just appeared starts where it is, not at 0.
+    undelayed:
+      target.undelayed === undefined
+        ? undefined
+        : curr.undelayed === undefined
+          ? target.undelayed
+          : ease(curr.undelayed, target.undelayed)
   };
 }
 
-function lerpChannel(
+function easeChannel(
   curr: ChannelResolvedSnapshot,
-  target: ChannelResolvedSnapshot
+  target: ChannelResolvedSnapshot,
+  slot: number,
+  k: number
 ): ChannelResolvedSnapshot {
   return {
-    frequency: lerpSample(curr.frequency, target.frequency),
-    frequency_balance: lerpSample(curr.frequency_balance, target.frequency_balance),
-    intensity_balance: lerpSample(curr.intensity_balance, target.intensity_balance),
-    intensity: lerpSample(curr.intensity, target.intensity)
+    frequency: easeSample(curr.frequency, target.frequency, slot, k),
+    frequency_balance: easeSample(curr.frequency_balance, target.frequency_balance, slot, k),
+    intensity_balance: easeSample(curr.intensity_balance, target.intensity_balance, slot, k),
+    intensity: easeSample(curr.intensity, target.intensity, slot, k)
   };
 }
 
-function animate() {
-  currentA = lerpChannel(currentA, latestA);
-  currentB = lerpChannel(currentB, latestB);
+function animate(now: number) {
+  const dt = lastFrame === null ? 16 : Math.min(100, Math.max(0, now - lastFrame));
+  lastFrame = now;
+  const k = 1 - Math.exp(-dt / EASE_TAU_MS);
+  // Hold the last slot if the next tick is late.
+  const slot = Math.min(3, Math.max(0, Math.floor((now - arrivedAt) / SLOT_MS)));
+  currentA = easeChannel(currentA, latestA, slot, k);
+  currentB = easeChannel(currentB, latestB, slot, k);
   smoothA.set(currentA);
   smoothB.set(currentB);
 
@@ -133,6 +175,7 @@ function handleResolvedUpdate(payload: ResolvedUpdatePayload) {
   if (!isTracking) return;
   latestA = payload.channel_a;
   latestB = payload.channel_b;
+  arrivedAt = performance.now();
   targetA.set(latestA);
   targetB.set(latestB);
 }
@@ -161,6 +204,7 @@ export async function startResolvedTracking(): Promise<void> {
  */
 export function stopResolvedTracking(): void {
   isTracking = false;
+  lastFrame = null;
 
   if (unlistenFn !== null) {
     unlistenFn();
@@ -177,7 +221,8 @@ export function isResolvedTrackingActive(): boolean {
   return isTracking;
 }
 
-/** Smoothed per-channel snapshot. Lerped each RAF toward the latest 10Hz arrival. */
+/** Smoothed per-channel snapshot: the sent slots played back on the clock,
+ *  eased per frame with a time constant (frame-rate independent). */
 export const resolvedChannelA: Readable<ChannelResolvedSnapshot> = { subscribe: smoothA.subscribe };
 export const resolvedChannelB: Readable<ChannelResolvedSnapshot> = { subscribe: smoothB.subscribe };
 
@@ -205,6 +250,14 @@ export function isLinkedSample(sample: ResolvedSampleSnapshot): boolean {
  */
 export function indicatorOf(sample: ResolvedSampleSnapshot): number {
   return isLinkedSample(sample) ? sample.normalized_pre_range : 0;
+}
+
+/**
+ * Ghost marker value (0..1): where a delayed parameter's input is now,
+ * before the delay. `null` for Static parameters or no delay.
+ */
+export function ghostOf(sample: ResolvedSampleSnapshot): number | null {
+  return isLinkedSample(sample) && sample.undelayed !== undefined ? sample.undelayed : null;
 }
 
 /**

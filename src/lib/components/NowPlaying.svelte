@@ -1,10 +1,14 @@
 <script lang="ts">
-  import { Film, Minus, Plus, RotateCcw } from 'lucide-svelte';
+  import { Film, FileText, AudioWaveform, Plug } from 'lucide-svelte';
   import { channelA, channelB } from '$lib/stores/channels';
+  import ScriptTraceGraph, { TRACE_COLORS } from './ScriptTraceGraph.svelte';
+  import ScriptValuePill from './ScriptValuePill.svelte';
   import {
     scriptStatus,
-    nudgeScript,
-    formatOffset,
+    scriptSettings,
+    setTraceHeight,
+    TRACE_HEIGHT_MIN,
+    TRACE_HEIGHT_MAX,
     formatClock,
     SCRIPT_AXES,
     type ScriptAxisStatus
@@ -12,7 +16,51 @@
 
   const PLAYER_LABEL: Record<string, string> = { vlc: 'VLC', deovr: 'DeoVR', off: 'Off' };
 
+  interface Props {
+    /** Open Settings at a tab (the dropdowns link to Settings → Scripts). */
+    onOpenSettings?: (tab: string) => void;
+  }
+  let { onOpenSettings }: Props = $props();
+  const openScripts = () => onOpenSettings?.('scripts');
+
   let status = $derived($scriptStatus);
+
+  /** Axis whose dropdown is open: its pills stay bright. */
+  let openAxis: string | null = $state(null);
+  function keep(axis: string) {
+    return (o: boolean) => {
+      if (o) openAxis = axis;
+      else if (openAxis === axis) openAxis = null;
+    };
+  }
+
+  type Row = ScriptAxisStatus & { linked: boolean };
+  /** The source icon and its tooltip. */
+  function source(row: Row): { kind: 'script' | 'pattern' | 'tcode'; active: boolean; title: string } {
+    const nolink = row.linked ? '' : '\nNo channel parameter is linked to this axis, so it has no effect.';
+    if (row.owned && row.script)
+      return { kind: 'script', active: true, title: `Script: ${row.script}\nThe script drives this axis; WebSocket T-Code for it is ignored.${nolink}` };
+    if (row.script)
+      return { kind: 'script', active: false, title: `Script (idle): ${row.script}\nLoaded but not driving (paused or not connected).${nolink}` };
+    if (row.owned)
+      return { kind: 'pattern', active: true, title: `Pattern only\nNo script for this axis: the pattern alone drives it, scaled by the blend.${nolink}` };
+    return { kind: 'tcode', active: false, title: `T-Code\nNo script for this axis; WebSocket T-Code still drives it. Raise the blend to start a pattern.${nolink}` };
+  }
+
+  /** Wave height: follows the saved setting, moves locally while dragging. */
+  let dragHeight: number | null = $state(null);
+  let traceHeight = $derived(dragHeight ?? $scriptSettings?.traceHeightPx ?? 40);
+  let heightSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  function onHeightInput(e: Event) {
+    const v = Number((e.currentTarget as HTMLInputElement).value);
+    dragHeight = v;
+    // Debounce the save; the backend persists it.
+    if (heightSaveTimer) clearTimeout(heightSaveTimer);
+    heightSaveTimer = setTimeout(async () => {
+      await setTraceHeight(v);
+      dragHeight = null;
+    }, 250);
+  }
 
   /** T-Code axes any channel parameter is linked to. */
   let linkedAxes = $derived.by(() => {
@@ -27,14 +75,15 @@
 
   /** Rows: every linked axis, plus any axis a script loaded for (flagged). */
   let rows = $derived.by(() => {
-    if (!status) return [] as (ScriptAxisStatus & { linked: boolean })[];
+    if (!status) return [] as Row[];
     return status.axes
-      .filter((a) => linkedAxes.has(a.axis) || a.script !== null)
+      .filter((a) => linkedAxes.has(a.axis) || a.script !== null || a.patternBlend > 0)
       .filter((a) => (SCRIPT_AXES as readonly string[]).includes(a.axis))
       .map((a) => ({ ...a, linked: linkedAxes.has(a.axis) }));
   });
 
   let active = $derived(!!status && status.player !== 'off' && status.media !== null);
+
 
   let linkTone = $derived.by(() => {
     if (!status) return 'bg-muted-foreground';
@@ -52,6 +101,9 @@
     if (status.link === 'error') return `${name}: not connected`;
     return name;
   });
+
+  const btn = 'p-0.5 rounded hover:bg-muted';
+  const label = 'text-[10px] uppercase tracking-wide text-muted-foreground';
 </script>
 
 {#if status && status.player !== 'off'}
@@ -65,35 +117,34 @@
         {active ? status.media : 'Nothing playing'}
       </span>
       {#if active}
-        <span class="shrink-0 font-mono text-muted-foreground">
+        <span class="shrink-0 font-mono tabular-nums text-muted-foreground" title="Position (inferred between player updates) / length">
           {formatClock(status.positionMs)} / {formatClock(status.durationMs)}
         </span>
         {#if !status.playing}
           <span class="shrink-0 text-muted-foreground">paused</span>
         {/if}
         {#if status.rate !== 1}
-          <span class="shrink-0 font-mono text-muted-foreground">{status.rate.toFixed(2)}x</span>
+          <span class="shrink-0 font-mono text-muted-foreground" title="Playback rate">{status.rate.toFixed(2)}x</span>
         {/if}
       {/if}
-      <span class="ml-auto flex items-center gap-1.5 shrink-0" title={status.linkDetail ?? ''}>
-        <span class="h-2 w-2 rounded-full {linkTone}"></span>
-        <span class="text-muted-foreground">{linkText}</span>
-      </span>
-      {#if active}
-        <span class="flex items-center gap-0.5 shrink-0 pl-2 border-l border-border">
-          <span class="text-muted-foreground mr-1">Offset</span>
-          <button class="p-0.5 rounded hover:bg-muted" title="Global offset earlier" onclick={() => nudgeScript('global', 'offset', 'down')}>
-            <Minus class="h-3 w-3" />
-          </button>
-          <span class="font-mono w-14 text-center">{formatOffset(status.globalOffsetMs)}</span>
-          <button class="p-0.5 rounded hover:bg-muted" title="Global offset later" onclick={() => nudgeScript('global', 'offset', 'up')}>
-            <Plus class="h-3 w-3" />
-          </button>
-          <button class="p-0.5 rounded hover:bg-muted" title="Reset global offset" onclick={() => nudgeScript('global', 'offset', 'reset')}>
-            <RotateCcw class="h-3 w-3" />
-          </button>
+      <span class="ml-auto flex items-center gap-1.5 shrink-0" data-testid="now-playing-header-pills">
+        {#if status.profiles.length > 0}
+          <span class={label}>Profile</span>
+          <ScriptValuePill
+            kind="profile"
+            value={status.activeProfile}
+            profiles={status.profiles}
+            onOpenSettings={openScripts}
+          />
+        {/if}
+        {#if active}
+          <ScriptValuePill kind="goff" value={status.globalOffsetMs} onOpenSettings={openScripts} />
+        {/if}
+        <span class="flex items-center gap-1.5" title={status.linkDetail ?? ''}>
+          <span class="h-2 w-2 rounded-full {linkTone}"></span>
+          <span class="text-muted-foreground">{linkText}</span>
         </span>
-      {/if}
+      </span>
     </div>
 
     {#if active}
@@ -103,40 +154,89 @@
         </div>
       {/if}
       {#each rows as row (row.axis)}
-        <div class="flex items-center gap-2 min-w-0 {row.linked ? '' : 'opacity-60'}" data-testid="now-playing-axis-{row.axis}">
-          <span class="font-mono w-6 shrink-0">{row.axis}</span>
-          {#if row.owned}
-            <span class="shrink-0 rounded px-1.5 py-0.5 bg-primary/15 text-primary">Script</span>
-            <span class="truncate text-muted-foreground" title={row.script ?? ''}>{row.script}</span>
-          {:else if row.script}
-            <span class="shrink-0 rounded px-1.5 py-0.5 bg-muted text-muted-foreground">Script (idle)</span>
-            <span class="truncate text-muted-foreground" title={row.script}>{row.script}</span>
-          {:else}
-            <span class="shrink-0 rounded px-1.5 py-0.5 bg-muted text-muted-foreground">T-Code</span>
-            <span class="truncate text-muted-foreground">no script for this axis</span>
+        {@const src = source(row)}
+        {@const wave = row.owned || !!row.script}
+        <div class="wrap {row.linked ? '' : 'opacity-60'}" data-testid="now-playing-axis-{row.axis}">
+          {#if wave}
+            <ScriptTraceGraph axis={row.axis} height={traceHeight} />
           {/if}
-          {#if !row.linked}
-            <span class="shrink-0 text-muted-foreground">(no channel linked)</span>
-          {/if}
-          <span class="ml-auto flex items-center gap-0.5 shrink-0">
-            {#if row.value !== null}
-              <span class="w-16 h-1.5 rounded bg-muted overflow-hidden mr-2" title="Script output">
-                <span class="block h-full bg-primary" style="width: {Math.round(row.value * 100)}%"></span>
-              </span>
-            {/if}
-            <button class="p-0.5 rounded hover:bg-muted" title="{row.axis} offset earlier" onclick={() => nudgeScript(row.axis, 'offset', 'down')}>
-              <Minus class="h-3 w-3" />
-            </button>
-            <span class="font-mono w-14 text-center">{formatOffset(row.offsetMs)}</span>
-            <button class="p-0.5 rounded hover:bg-muted" title="{row.axis} offset later" onclick={() => nudgeScript(row.axis, 'offset', 'up')}>
-              <Plus class="h-3 w-3" />
-            </button>
-            <button class="p-0.5 rounded hover:bg-muted" title="Reset {row.axis} offset" onclick={() => nudgeScript(row.axis, 'offset', 'reset')}>
-              <RotateCcw class="h-3 w-3" />
-            </button>
-          </span>
+          <div class="overlay {wave ? 'absolute left-1.5 top-1' : 'py-0.5'}" class:keep={openAxis === row.axis}>
+            <span class="ax">{row.axis}</span>
+            <span
+              class="ico {src.active ? 'text-primary' : 'text-muted-foreground'}"
+              title={src.title}
+              data-testid="now-playing-source-{row.axis}"
+              data-source={src.kind}
+            >
+              {#if src.kind === 'script'}
+                <FileText class="h-3.5 w-3.5" />
+              {:else if src.kind === 'pattern'}
+                <AudioWaveform class="h-3.5 w-3.5" />
+              {:else}
+                <Plug class="h-3.5 w-3.5" />
+              {/if}
+            </span>
+            <ScriptValuePill kind="pattern" axis={row.axis} value={row.pattern} onOpenChange={keep(row.axis)} onOpenSettings={openScripts} />
+            <ScriptValuePill kind="blend" axis={row.axis} value={row.patternBlend} onOpenChange={keep(row.axis)} onOpenSettings={openScripts} />
+            <ScriptValuePill kind="speed" axis={row.axis} value={row.patternSpeed} onOpenChange={keep(row.axis)} onOpenSettings={openScripts} />
+            <ScriptValuePill kind="offset" axis={row.axis} value={row.offsetMs} onOpenChange={keep(row.axis)} onOpenSettings={openScripts} />
+          </div>
         </div>
       {/each}
+      {#if rows.length > 0}
+        <div class="flex items-center gap-3 flex-wrap {label}" data-testid="now-playing-trace-legend">
+          <span class="flex items-center gap-1"><span class="inline-block w-3 h-0.5 rounded" style="background: {TRACE_COLORS.script}"></span>Script</span>
+          <span class="flex items-center gap-1" title="Faint while its blend is 0%: it shows what would be mixed in"><span class="inline-block w-3 h-0.5 rounded" style="background: {TRACE_COLORS.pattern}"></span>Pattern</span>
+          <span class="flex items-center gap-1"><span class="inline-block w-3 h-[3px] rounded" style="background: {TRACE_COLORS.out}"></span>Output</span>
+          <span class="flex items-center gap-1" title="Right of the now line: what the next second is predicted to be">┆ dashed = coming up</span>
+          <label class="ml-auto flex items-center gap-1.5" title="Height of each axis's wave">
+            <span>Wave height</span>
+            <input
+              type="range"
+              min={TRACE_HEIGHT_MIN}
+              max={TRACE_HEIGHT_MAX}
+              step="4"
+              value={traceHeight}
+              oninput={onHeightInput}
+              class="w-20 h-1 cursor-pointer accent-primary"
+              data-testid="now-playing-wave-height"
+            />
+            <span class="font-mono w-9 normal-case">{traceHeight}px</span>
+          </label>
+        </div>
+      {/if}
     {/if}
   </div>
 {/if}
+
+<style>
+  .wrap {
+    position: relative;
+  }
+  .overlay {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+    flex-wrap: wrap;
+    opacity: 0.35;
+    transition: opacity 0.15s;
+  }
+  .wrap:hover .overlay,
+  .overlay.keep {
+    opacity: 1;
+  }
+  .ax {
+    font-family: ui-monospace, Consolas, monospace;
+    font-weight: 600;
+    background: hsl(240 10% 10% / 0.85);
+    border-radius: 4px;
+    padding: 0 4px;
+  }
+  .ico {
+    width: 16px;
+    height: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+</style>

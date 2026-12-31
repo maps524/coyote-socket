@@ -15,6 +15,7 @@
     parameterName?: string;
     source: ParameterSource;
     indicatorValue?: number; // 0-1 normalized input position
+    ghostValue?: number | null; // 0-1 undelayed input (only when the link has a delay)
     min?: number;
     max?: number;
     step?: number;
@@ -31,6 +32,7 @@
     parameterName = 'Parameter',
     source,
     indicatorValue = 0,
+    ghostValue = null,
     min = 0,
     max = 200,
     step = 2,
@@ -482,6 +484,7 @@
   let maxPercent = $derived((maxValue / max) * 100);
   // Calculate indicator position within the min-max range
   let indicatorPercent = $derived(minPercent + (indicatorValue * (maxPercent - minPercent)));
+  let ghostPercent = $derived(ghostValue === null ? null : minPercent + ghostValue * (maxPercent - minPercent));
 </script>
 
 <div class="{showWrapper ? (compact ? 'space-y-1' : 'bg-card border rounded-lg p-4') : 'space-y-1'}">
@@ -729,6 +732,16 @@
          where the thumb visually sits at min / max (browsers position the
          thumb's center at min+half-thumb on the left, max-half-thumb on
          the right, not at the absolute edges of the input). -->
+    {#if isLinked && ghostPercent !== null}
+    <!-- Ghost: the input before its delay, so you can see what is coming. -->
+    <div
+      class="ghost-indicator absolute top-1/2 pointer-events-none z-20"
+      style="left: calc(12px + {ghostPercent} * (100% - 24px) / 100);"
+      title="Input now, before the delay"
+    >
+      <div class="absolute -translate-x-1/2 -translate-y-1/2 w-0.5 h-4 rounded-full bg-white/35"></div>
+    </div>
+    {/if}
     {#if isLinked}
     <div
       class="position-indicator absolute top-1/2 pointer-events-none z-20"

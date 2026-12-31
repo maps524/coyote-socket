@@ -15,10 +15,11 @@
 </script>
 
 <div class="w-full flex-1 min-h-0 flex flex-col">
-  <div class="flex border-b border-border shrink-0">
+  <!-- Wraps onto a second row rather than pushing tabs out of the dialog. -->
+  <div class="flex flex-wrap border-b border-border shrink-0">
     {#each tabs as tab}
       <button
-        class="px-4 py-2 text-sm font-medium transition-colors hover:text-primary relative {value === tab.value ? 'text-primary' : 'text-muted-foreground'}"
+        class="px-3 py-2 text-sm font-medium whitespace-nowrap transition-colors hover:text-primary relative {value === tab.value ? 'text-primary' : 'text-muted-foreground'}"
         onclick={() => selectTab(tab.value)}
       >
         {tab.label}

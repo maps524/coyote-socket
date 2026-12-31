@@ -15,7 +15,7 @@
 //!   the last written value while paused (the no-input setting does not
 //!   apply to it), exactly as when MFP pauses.
 //! - **Ease-in:** after a seek, a large discrete jump (offset moved by more
-//!   than [`SEEK_THRESHOLD_MS`], or a reset), or when output restarts after
+//!   than [`OFFSET_JUMP_MS`], or a reset), or when output restarts after
 //!   more than [`RESUME_GAP_MS`] without a write, the output moves over
 //!   `ease_ms` with a smoothstep from where the axis is (the last written
 //!   value, or the input bus's held value after a gap) to the live script.
@@ -24,16 +24,29 @@
 //!   stopped or changed, player closed, stale or switched off, script gone),
 //!   it is ramped to 0 over `ease_ms` and only then released. Without this
 //!   the engine would hold the last intensity indefinitely.
+//! - **Patterns:** `lerp(script, pattern, blend)`, computed before the ease.
+//!   Small blend and speed steps apply on the next tick; the oscillator's
+//!   phase accumulator keeps speed changes continuous. Resets and shape
+//!   changes are discrete jumps and ease. An axis with a blend but no script
+//!   gets a pattern-only driver, which runs only while at least one script is
+//!   loaded for the video (or `patterns_without_script` is on) and is
+//!   released with the same ramp when its blend returns to 0.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::ownership;
+use super::pattern::{self, Oscillator, PatternKind};
 use super::sampler::Sampler;
-use super::source::SEEK_THRESHOLD_MS;
+/// An offset change bigger than this (ms) is a discrete jump and eases.
+pub const OFFSET_JUMP_MS: f64 = 1500.0;
 
 /// Longer than this without a write and the output restarts with an ease
 /// from the axis's held value.
 pub const RESUME_GAP_MS: f64 = 1000.0;
+
+/// How far ahead the trace predicts, for the "coming up" part of the graph.
+/// Display only: nothing ahead is ever written.
+pub const LOOKAHEAD_MS: f64 = 1000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TickInput {
@@ -47,6 +60,47 @@ pub struct TickInput {
     pub ease_ms: f64,
     /// The axis's current value on the input bus (what the engine holds).
     pub held: Option<f64>,
+    pub pattern: PatternInput,
+}
+
+/// Per-axis pattern parameters for one tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PatternInput {
+    pub kind: PatternKind,
+    pub speed_hz: f64,
+    /// 0 = script only, 1 = pattern only.
+    pub blend: f64,
+    /// Keep the pattern moving (and writing) while the media is paused.
+    pub while_paused: bool,
+}
+
+impl Default for PatternInput {
+    fn default() -> Self {
+        Self { kind: PatternKind::Sine, speed_hz: 1.0, blend: 0.0, while_paused: false }
+    }
+}
+
+/// What one write was made of, for the "Now playing" trace graph. Recorded
+/// from the very values `step` used, so the graph shows the real blend.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct AxisTrace {
+    /// Raw script value at the offset-adjusted time (`None`: no script).
+    pub script: Option<f64>,
+    /// Pattern shape value this tick, whether or not it is blended in.
+    pub pattern: Option<f64>,
+    /// Blend amount used (0 = script only).
+    pub blend: f64,
+    /// What was written: `lerp(script, pattern, blend)` after any ease or
+    /// release ramp.
+    pub out: f64,
+    /// Display only: the script `LOOKAHEAD_MS` ahead, same offsets.
+    pub script_ahead: Option<f64>,
+    /// Display only: the pattern shape `LOOKAHEAD_MS` ahead at the current
+    /// speed (`None` when the pattern is not running).
+    pub pattern_ahead: Option<f64>,
+    /// Display only: `blend(script_ahead, pattern_ahead, blend)`, with no
+    /// ease. `None` on release ramps.
+    pub out_ahead: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,15 +111,19 @@ struct Ease {
 
 #[derive(Debug, Clone)]
 pub struct AxisDriver {
-    pub sampler: Sampler,
+    /// `None` for a pattern-only axis.
+    pub sampler: Option<Sampler>,
     /// File name shown in the UI.
-    pub script_name: String,
+    pub script_name: Option<String>,
+    osc: Oscillator,
     last_out: Option<f64>,
     last_write_ms: Option<f64>,
     ease: Option<Ease>,
     /// A seek seen while nothing was written; consumed by the next write.
     pending_seek: bool,
     last_offset_ms: Option<f64>,
+    /// Components of the last write; `None` on ticks that wrote nothing.
+    last_trace: Option<AxisTrace>,
 }
 
 pub fn smoothstep(p: f64) -> f64 {
@@ -76,24 +134,50 @@ pub fn smoothstep(p: f64) -> f64 {
 impl AxisDriver {
     pub fn new(sampler: Sampler, script_name: String) -> Self {
         Self {
-            sampler,
-            script_name,
+            sampler: Some(sampler),
+            script_name: Some(script_name),
+            osc: Oscillator::default(),
             last_out: None,
             last_write_ms: None,
             ease: None,
             pending_seek: false,
             last_offset_ms: None,
+            last_trace: None,
         }
+    }
+
+    /// An axis driven by its pattern alone (no script matched).
+    pub fn pattern_only() -> Self {
+        Self {
+            sampler: None,
+            script_name: None,
+            osc: Oscillator::default(),
+            last_out: None,
+            last_write_ms: None,
+            ease: None,
+            pending_seek: false,
+            last_offset_ms: None,
+            last_trace: None,
+        }
+    }
+
+    pub fn has_script(&self) -> bool {
+        self.sampler.is_some()
     }
 
     pub fn last_out(&self) -> Option<f64> {
         self.last_out
     }
 
+    /// Components of this tick's write, or `None` if it wrote nothing.
+    pub fn last_trace(&self) -> Option<AxisTrace> {
+        self.last_trace
+    }
+
     /// The raw script value at the offset-adjusted time.
-    pub fn script_value(&mut self, inp: &TickInput) -> f64 {
-        self.sampler
-            .sample(inp.position_ms - inp.global_offset_ms - inp.axis_offset_ms)
+    pub fn script_value(&mut self, inp: &TickInput) -> Option<f64> {
+        let t = inp.position_ms - inp.global_offset_ms - inp.axis_offset_ms;
+        self.sampler.as_mut().map(|s| s.sample(t))
     }
 
     /// Latch discontinuities so they survive ticks that write nothing.
@@ -103,7 +187,7 @@ impl AxisDriver {
         }
         let offset = inp.global_offset_ms + inp.axis_offset_ms;
         if let Some(prev) = self.last_offset_ms {
-            if (offset - prev).abs() > SEEK_THRESHOLD_MS {
+            if (offset - prev).abs() > OFFSET_JUMP_MS {
                 self.pending_seek = true;
             }
         }
@@ -111,13 +195,48 @@ impl AxisDriver {
     }
 
     /// Value to write this tick, or `None` to write nothing.
+    ///
+    /// Paused: nothing, unless a pattern is blended in and patterns are set
+    /// to run while paused (then the script side holds its paused value).
     pub fn step(&mut self, inp: &TickInput) -> Option<f64> {
         self.note_discontinuities(inp);
-        if !inp.playing {
+        let pat = &inp.pattern;
+        let patterned = pat.blend > 0.0;
+        let running = inp.playing || (patterned && pat.while_paused);
+        let phase = self.osc.advance(inp.now_ms, pat.speed_hz, running);
+        self.last_trace = None;
+        if !running {
             return None;
         }
-        let raw = self.script_value(inp);
-        Some(self.ease_and_record(raw, inp))
+        let script = self.script_value(inp);
+        let pat_value = pattern::shape(pat.kind, phase);
+        let target = if patterned {
+            pattern::blend(script, pat_value, pat.blend)
+        } else {
+            script?
+        };
+        let out = self.ease_and_record(target, inp);
+        // Look-ahead, computed after `out` and from read-only queries
+        // (`Sampler::peek`, a pure shape), so it cannot change what is written.
+        let t_ahead = inp.position_ms - inp.global_offset_ms - inp.axis_offset_ms + LOOKAHEAD_MS;
+        let script_ahead = self.sampler.as_ref().map(|s| s.peek(t_ahead));
+        let speed = if pat.speed_hz.is_finite() { pat.speed_hz.clamp(0.0, pattern::MAX_SPEED_HZ) } else { 0.0 };
+        let pattern_ahead = pattern::shape(pat.kind, phase + speed * LOOKAHEAD_MS / 1000.0);
+        let out_ahead = if patterned {
+            Some(pattern::blend(script_ahead, pattern_ahead, pat.blend))
+        } else {
+            script_ahead
+        };
+        self.last_trace = Some(AxisTrace {
+            script,
+            pattern: Some(pat_value),
+            blend: if patterned { pat.blend.clamp(0.0, 1.0) } else { 0.0 },
+            out,
+            script_ahead,
+            pattern_ahead: Some(pattern_ahead),
+            out_ahead,
+        });
+        Some(out)
     }
 
     /// Apply the ease to an already-computed target and remember the output.
@@ -179,12 +298,18 @@ pub struct CoreInput {
     pub held: BTreeMap<String, f64>,
     /// Bumped by a reset or other discrete settings jump.
     pub jump_epoch: u64,
+    /// Per-axis pattern settings; missing axes have blend 0.
+    pub patterns: BTreeMap<String, PatternInput>,
+    /// Run pattern-only axes even when no script is loaded.
+    pub patterns_without_script: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CoreOutput {
     pub writes: Vec<(String, f64)>,
     pub owned_mask: u8,
+    /// One entry per write, in the same order, for the trace graph.
+    pub traces: Vec<(String, AxisTrace)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -213,12 +338,35 @@ impl PlayerCore {
         self.seen_seek_epoch = seek_epoch;
     }
 
+    /// Create pattern-only drivers for blended axes without a script, and
+    /// drop them when their blend returns to 0 (the next `driving` diff then
+    /// ramps them down).
+    fn sync_pattern_drivers(&mut self, inp: &CoreInput) {
+        for axis in ownership::AXES {
+            let blended = inp.patterns.get(axis).is_some_and(|p| p.blend > 0.0);
+            match self.drivers.get(axis).map(|d| d.has_script()) {
+                None if blended && inp.snap.live => {
+                    self.drivers.insert(axis.to_string(), AxisDriver::pattern_only());
+                }
+                Some(false) if !blended => {
+                    self.drivers.remove(axis);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Axes that would be driven this tick.
     fn driving(&self, inp: &CoreInput) -> BTreeSet<String> {
         if !inp.snap.live {
             return BTreeSet::new();
         }
-        self.drivers.keys().cloned().collect()
+        let any_script = self.drivers.values().any(|d| d.has_script());
+        self.drivers
+            .iter()
+            .filter(|(_, d)| d.has_script() || any_script || inp.patterns_without_script)
+            .map(|(a, _)| a.clone())
+            .collect()
     }
 
     pub fn tick(&mut self, inp: &CoreInput) -> CoreOutput {
@@ -227,6 +375,7 @@ impl PlayerCore {
         let jumped = inp.jump_epoch != self.seen_jump_epoch;
         self.seen_jump_epoch = inp.jump_epoch;
 
+        self.sync_pattern_drivers(inp);
         let driving = self.driving(inp);
 
         // Axes no longer driven are ramped to 0 from what they last got.
@@ -253,9 +402,13 @@ impl PlayerCore {
                 axis_offset_ms: inp.axis_offsets_ms.get(axis).copied().unwrap_or(0.0),
                 ease_ms: inp.ease_ms,
                 held: inp.held.get(axis).copied(),
+                pattern: inp.patterns.get(axis).copied().unwrap_or_default(),
             };
             if let Some(v) = driver.step(&t) {
                 out.writes.push((axis.clone(), v));
+                if let Some(tr) = driver.last_trace() {
+                    out.traces.push((axis.clone(), tr));
+                }
             }
             out.owned_mask |= ownership::mask_for([axis.as_str()]);
         }
@@ -274,6 +427,15 @@ impl PlayerCore {
                 r.from * (1.0 - smoothstep(p))
             };
             out.writes.push((axis.clone(), v));
+            out.traces.push((axis.clone(), AxisTrace {
+                script: None,
+                pattern: None,
+                blend: 0.0,
+                out: v,
+                script_ahead: None,
+                pattern_ahead: None,
+                out_ahead: None,
+            }));
             out.owned_mask |= ownership::mask_for([axis.as_str()]);
         }
         for axis in done {
@@ -323,6 +485,7 @@ mod tests {
             axis_offset_ms: 0.0,
             ease_ms: 500.0,
             held: None,
+            pattern: PatternInput::default(),
         }
     }
 
@@ -485,6 +648,8 @@ mod tests {
             ease_ms: 500.0,
             held: BTreeMap::new(),
             jump_epoch: 0,
+            patterns: BTreeMap::new(),
+            patterns_without_script: false,
         }
     }
 
@@ -617,5 +782,195 @@ mod tests {
         i.held.insert("L0".into(), 0.6);
         let v = value(&c.tick(&i), "L0").unwrap();
         assert!((v - 0.6).abs() < 1e-9, "{v}");
+    }
+
+    // ---- patterns ----
+
+    fn warm_pattern(d: &mut AxisDriver, p: PatternInput, until: f64) -> f64 {
+        let mut t = 0.0;
+        let mut last = 0.0;
+        while t <= until {
+            let mut i = inp(t, 5000.0 + t);
+            i.pattern = p;
+            last = d.step(&i).unwrap();
+            t += 10.0;
+        }
+        last
+    }
+
+    #[test]
+    fn blend_mixes_script_and_pattern_and_zero_is_pure_script() {
+        let p = PatternInput { kind: PatternKind::Saw, speed_hz: 0.0, blend: 0.0, while_paused: false };
+        let mut d = ramp_driver();
+        let v = warm_pattern(&mut d, p, 1000.0);
+        assert!((v - 0.6).abs() < 1e-9, "blend 0 is the script: {v}");
+        let mut i = inp(1010.0, 6010.0);
+        i.pattern = PatternInput { blend: 0.25, ..p };
+        let v = d.step(&i).unwrap();
+        assert!((v - 0.601 * 0.75).abs() < 1e-9, "a small blend step applies on the next tick: {v}");
+    }
+
+    #[test]
+    fn pattern_only_axis_follows_the_pattern_scaled_by_blend() {
+        let mut d = AxisDriver::pattern_only();
+        let p = PatternInput { kind: PatternKind::Triangle, speed_hz: 1.0, blend: 0.5, while_paused: false };
+        warm_pattern(&mut d, p, 1000.0);
+        let mut i = inp(1250.0, 0.0);
+        i.pattern = p;
+        let v = d.step(&i).unwrap();
+        assert!((v - 0.25).abs() < 1e-6, "{v}");
+        i.pattern.blend = 0.0;
+        assert_eq!(d.step(&i), None, "no script and no blend: nothing to drive");
+    }
+
+    #[test]
+    fn paused_pattern_is_still_unless_enabled() {
+        let p = PatternInput { kind: PatternKind::Sine, speed_hz: 1.0, blend: 1.0, while_paused: false };
+        let mut d = ramp_driver();
+        warm_pattern(&mut d, p, 1000.0);
+        let mut i = inp(1010.0, 6000.0);
+        i.playing = false;
+        i.pattern = p;
+        assert_eq!(d.step(&i), None);
+        i.pattern.while_paused = true;
+        i.now_ms = 1020.0;
+        assert!(d.step(&i).is_some(), "runs while paused when asked");
+    }
+
+    #[test]
+    fn speed_changes_do_not_jump_the_output() {
+        let p = PatternInput { kind: PatternKind::Sine, speed_hz: 0.5, blend: 1.0, while_paused: false };
+        let mut d = AxisDriver::pattern_only();
+        let before = warm_pattern(&mut d, p, 2000.0);
+        let mut i = inp(2010.0, 0.0);
+        i.pattern = PatternInput { speed_hz: 4.0, ..p };
+        let after = d.step(&i).unwrap();
+        assert!((after - before).abs() <= std::f64::consts::PI * 4.0 * 0.010 + 1e-9, "{before} -> {after}");
+    }
+
+    fn with_pattern(mut i: CoreInput, axis: &str, blend: f64) -> CoreInput {
+        i.patterns.insert(
+            axis.to_string(),
+            PatternInput { kind: PatternKind::Sine, speed_hz: 1.0, blend, while_paused: false },
+        );
+        i
+    }
+
+    #[test]
+    fn core_runs_pattern_only_axes_only_alongside_a_script() {
+        // No script loaded for this video: a saved blend must not start a pattern.
+        let mut c = PlayerCore::default();
+        let o = c.tick(&with_pattern(cin(0.0, true, true), "R0", 0.5));
+        assert_eq!(o.owned_mask, 0, "pattern-only axis stays off without a script");
+        assert!(o.writes.is_empty());
+        // ...unless asked.
+        let mut i = with_pattern(cin(10.0, true, true), "R0", 0.5);
+        i.patterns_without_script = true;
+        let o = c.tick(&i);
+        assert_eq!(o.owned_mask, ownership::mask_for(["R0"]));
+        // With a script on another axis, it runs.
+        let mut c = core_with(&["L0"]);
+        let o = c.tick(&with_pattern(cin(0.0, true, true), "R0", 0.5));
+        assert_eq!(o.owned_mask, ownership::mask_for(["L0", "R0"]));
+    }
+
+    /// Blend Reset on a pattern-only axis drops its driver; the axis must be
+    /// ramped down, not left holding its last value.
+    #[test]
+    fn core_ramps_a_pattern_only_axis_down_when_its_blend_goes_to_zero() {
+        let mut c = core_with(&["L0"]);
+        let mut t = 0.0;
+        while t <= 1250.0 {
+            c.tick(&with_pattern(cin(t, true, true), "R0", 0.8));
+            t += 10.0;
+        }
+        let o = c.tick(&with_pattern(cin(1260.0, true, true), "R0", 0.0));
+        assert!(c.is_releasing("R0"));
+        assert!(value(&o, "R0").unwrap() > 0.0, "ramps from its last value");
+        assert!(ownership::is_owned_in(o.owned_mask, "R0"), "owned until the ramp ends");
+    }
+
+    /// The trace carries exactly what the player computed: the script sample,
+    /// the pattern shape, and an output equal to lerp(script, pattern, blend).
+    #[test]
+    fn trace_payload_is_what_the_player_computed() {
+        let mut c = core_with(&["L0"]);
+        let mut t = 0.0;
+        let mut last = CoreOutput::default();
+        while t <= 1500.0 {
+            let mut i = with_pattern(cin(t, true, true), "L0", 0.4);
+            i.ease_ms = 0.0;
+            last = c.tick(&i);
+            t += 10.0;
+        }
+        assert_eq!(last.traces.len(), last.writes.len(), "one trace per write");
+        let (axis, tr) = &last.traces[0];
+        assert_eq!(axis, "L0");
+        let written = value(&last, "L0").unwrap();
+        assert_eq!(tr.out, written, "out is what reached process_command");
+        let script = tr.script.unwrap();
+        assert!((script - (5000.0 + 1500.0) / 10_000.0).abs() < 1e-9, "script sample: {script}");
+        let pat = tr.pattern.unwrap();
+        // Sine at 1 Hz from rest; the phase advanced 1.5 s -> 0.5 -> peak.
+        assert!((pat - pattern::shape(PatternKind::Sine, 0.5)).abs() < 1e-6, "pattern: {pat}");
+        assert_eq!(tr.blend, 0.4);
+        let lerp = script + (pat - script) * 0.4;
+        assert!((tr.out - lerp).abs() < 1e-9, "blended = lerp: {} vs {lerp}", tr.out);
+        // Look-ahead: the script 1 s on, the sine half a turn on (back to rest).
+        let sa = tr.script_ahead.unwrap();
+        assert!((sa - (5000.0 + 1500.0 + LOOKAHEAD_MS) / 10_000.0).abs() < 1e-9, "script ahead: {sa}");
+        let pa = tr.pattern_ahead.unwrap();
+        assert!((pa - pattern::shape(PatternKind::Sine, 1.5)).abs() < 1e-6, "pattern ahead: {pa}");
+        assert!((tr.out_ahead.unwrap() - (sa + (pa - sa) * 0.4)).abs() < 1e-9);
+    }
+
+    /// The look-ahead is display only: on every tick `out` (and the write)
+    /// is the ramp script at now, while `out_ahead` is the script 1 s on.
+    /// The ramp is position / 10 000, so both are known in closed form.
+    #[test]
+    fn lookahead_never_changes_what_is_written() {
+        let mut c = core_with(&["L0"]);
+        let mut t = 0.0;
+        while t <= 3000.0 {
+            let mut i = cin(t, true, true);
+            i.ease_ms = 0.0;
+            let o = c.tick(&i);
+            let (_, tr) = &o.traces[0];
+            let now = (5000.0 + t) / 10_000.0;
+            let ahead = (5000.0 + t + LOOKAHEAD_MS) / 10_000.0;
+            assert!((value(&o, "L0").unwrap() - now).abs() < 1e-9, "write at t={t}");
+            assert_eq!(Some(tr.out), value(&o, "L0"));
+            assert!((tr.out_ahead.unwrap() - ahead).abs() < 1e-9, "ahead at t={t}");
+            t += 10.0;
+        }
+    }
+
+    #[test]
+    fn trace_is_empty_when_nothing_is_written_and_marks_release_ramps() {
+        let mut c = core_with(&["L0"]);
+        run(&mut c, 0.0, 1000.0, true, true);
+        let paused = c.tick(&cin(1010.0, true, false));
+        assert!(paused.traces.is_empty(), "paused writes nothing, traces nothing");
+        let o = c.tick(&cin(1020.0, false, false));
+        let (_, tr) = o.traces.iter().find(|(a, _)| a == "L0").unwrap();
+        assert_eq!(tr.script, None);
+        assert_eq!(Some(tr.out), value(&o, "L0"), "release ramp is traced as output only");
+        assert_eq!((tr.script_ahead, tr.pattern_ahead, tr.out_ahead), (None, None, None), "no look-ahead on a ramp");
+    }
+
+    #[test]
+    fn core_eases_a_shape_change_or_blend_reset() {
+        let mut c = core_with(&["L0"]);
+        let mut t = 0.0;
+        while t <= 1250.0 {
+            c.tick(&with_pattern(cin(t, true, true), "L0", 1.0));
+            t += 10.0;
+        }
+        let before = c.drivers["L0"].last_out().unwrap();
+        // Blend 1 -> 0 is a reset: a jump to the raw script, so it eases.
+        let mut i = with_pattern(cin(1260.0, true, true), "L0", 0.0);
+        i.jump_epoch = 1;
+        let v = value(&c.tick(&i), "L0").unwrap();
+        assert!((v - before).abs() < 1e-9, "starts from {before}, got {v}");
     }
 }
