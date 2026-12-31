@@ -1955,7 +1955,7 @@
       </div>
 
       <!-- Script player: what is playing and which axes it drives -->
-      <NowPlaying />
+      <NowPlaying onOpenSettings={(tab) => { settingsTab = tab; settingsOpen = true; }} />
 
       <!-- Channel Controls -->
       <div class="grid grid-cols-2 gap-4">

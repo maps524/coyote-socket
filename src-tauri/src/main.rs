@@ -1340,6 +1340,8 @@ fn main() {
             script::script_save_settings,
             script::script_get_status,
             script::script_nudge,
+            script::script_set_axis,
+            script::script_preset,
             script::script_profile,
             script::script_scan_folders,
             script::script_rescan,

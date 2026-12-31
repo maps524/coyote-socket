@@ -36,6 +36,22 @@
   let testing = $state(false);
   let saveError = $state<string | null>(null);
 
+  /** Preset chips for the Now playing dropdowns, edited as a list. */
+  function presetText(list: number[] | undefined, scale = 1): string {
+    return (list ?? []).map((v) => Math.round(v * scale * 1000) / 1000).join(', ');
+  }
+  function parsePresets(e: Event, scale: number, min: number, max: number): number[] {
+    return (e.currentTarget as HTMLInputElement).value
+      .split(/[,\s]+/)
+      .map((t) => Number(t.replace('%', '').replace('x', '')))
+      .filter((v) => Number.isFinite(v))
+      .map((v) => Math.min(max, Math.max(min, v / scale)));
+  }
+  async function commitPresets(patch: Partial<ScriptSettings['presets']>) {
+    if (!settings) return;
+    await commit({ presets: { ...settings.presets, ...patch } });
+  }
+
   async function commit(patch: Partial<ScriptSettings>) {
     if (!settings) return;
     saveError = null;
@@ -392,6 +408,18 @@
           <input type="number" step="0.05" class={inputCls} aria-label="{axis} speed step" value={axisSettings(axis).speedStep}
             onchange={(e) => setAxisField(axis, { speedStep: num(e, 0.25, 0.01, 10) })} />
         {/each}
+      </div>
+      <div class="grid grid-cols-[auto_1fr] items-center gap-x-3 gap-y-1 pt-1" data-testid="script-presets">
+        <span class="col-span-2 text-muted-foreground">Presets in the Now playing dropdowns (comma separated; also editable there)</span>
+        <label for="preset-blend">Blend (%)</label>
+        <input id="preset-blend" class={inputCls} value={presetText(settings.presets?.blend, 100)}
+          onchange={(e) => commitPresets({ blend: parsePresets(e, 100, 0, 1) })} />
+        <label for="preset-speed">Speed (x)</label>
+        <input id="preset-speed" class={inputCls} value={presetText(settings.presets?.speed)}
+          onchange={(e) => commitPresets({ speed: parsePresets(e, 1, 0, 40) })} />
+        <label for="preset-offset">Offsets (ms)</label>
+        <input id="preset-offset" class={inputCls} value={presetText(settings.presets?.offsetMs)}
+          onchange={(e) => commitPresets({ offsetMs: parsePresets(e, 1, -60000, 60000) })} />
       </div>
       <label class="flex items-center gap-2 pt-1">
         <input type="checkbox" checked={settings.patternsWhilePaused}

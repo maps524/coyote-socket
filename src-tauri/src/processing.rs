@@ -1272,6 +1272,10 @@ pub struct Channel {
     /// authoritative — it stashes its last (latest-target) sample here
     /// and `build_channel_snapshot` reads it instead of re-resolving.
     pub(crate) last_frequency_sample: Option<crate::modulation::ResolvedSample>,
+    /// Display only: the four per-slot frequency values (normalized 0..1,
+    /// post-curve) the per-slot pass produced this tick, for the slider
+    /// marker. Taken by `build_channel_snapshot`.
+    pub(crate) last_frequency_slot_norms: Option<[f64; 4]>,
 }
 
 impl Channel {
@@ -1292,6 +1296,7 @@ impl Channel {
             last_buttplug_replay_ts: 0,
             last_intensity_sample: None,
             last_frequency_sample: None,
+            last_frequency_slot_norms: None,
         }
     }
 

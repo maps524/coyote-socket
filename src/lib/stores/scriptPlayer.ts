@@ -86,7 +86,19 @@ export interface ScriptSettings {
   bindingConflicts: string[];
   /** Height (px) of each axis's wave in the Now playing strip. */
   traceHeightPx: number;
+  /** Quick-pick chips in the Now playing dropdowns (global, not per profile). */
+  presets: ScriptPresets;
 }
+
+/** Mirrors `ScriptPresets` in src-tauri/src/settings.rs. */
+export interface ScriptPresets {
+  blend: number[];
+  speed: number[];
+  /** Shared by the axis offsets and the global offset. */
+  offsetMs: number[];
+}
+
+export type PresetKind = 'blend' | 'speed' | 'offset';
 
 export interface ScriptAxisStatus {
   axis: string;
@@ -130,8 +142,23 @@ export interface FolderReport {
 
 /** Mirrors `TraceBatch` in src-tauri/src/script/mod.rs. */
 interface TraceBatch {
-  samples: { t: number; axes: { axis: string; script: number | null; pattern: number | null; blend: number; out: number }[] }[];
+  samples: {
+    t: number;
+    axes: {
+      axis: string;
+      script: number | null;
+      pattern: number | null;
+      blend: number;
+      out: number;
+      scriptAhead: number | null;
+      patternAhead: number | null;
+      outAhead: number | null;
+    }[];
+  }[];
 }
+
+/** The trace predicts this far ahead (mirrors `player::LOOKAHEAD_MS`). */
+export const TRACE_LOOKAHEAD_MS = 1_000;
 
 /** One axis's history, as parallel arrays (oldest first). `t` is in the
  *  frontend's performance.now() clock. */
@@ -141,6 +168,11 @@ export interface AxisTrace {
   pattern: (number | null)[];
   blend: number[];
   out: number[];
+  /** Display only: the values predicted TRACE_LOOKAHEAD_MS after `t`
+   *  (null on release ramps). */
+  scriptAhead: (number | null)[];
+  patternAhead: (number | null)[];
+  outAhead: (number | null)[];
 }
 
 /** History kept per axis (ms); the graphs show this much. */
@@ -176,7 +208,7 @@ function ingestTrace(batch: TraceBatch): void {
     for (const a of s.axes) {
       let tr = traceBuffer.get(a.axis);
       if (!tr) {
-        tr = { t: [], script: [], pattern: [], blend: [], out: [] };
+        tr = { t: [], script: [], pattern: [], blend: [], out: [], scriptAhead: [], patternAhead: [], outAhead: [] };
         traceBuffer.set(a.axis, tr);
       }
       // A re-estimated offset can step backwards; keep time monotonic.
@@ -186,6 +218,9 @@ function ingestTrace(batch: TraceBatch): void {
       tr.pattern.push(a.pattern);
       tr.blend.push(a.blend);
       tr.out.push(a.out);
+      tr.scriptAhead.push(a.scriptAhead ?? null);
+      tr.patternAhead.push(a.patternAhead ?? null);
+      tr.outAhead.push(a.outAhead ?? null);
     }
   }
   const cutoff = arrival - TRACE_WINDOW_MS - 1000;
@@ -198,6 +233,9 @@ function ingestTrace(batch: TraceBatch): void {
       tr.pattern.splice(0, drop);
       tr.blend.splice(0, drop);
       tr.out.splice(0, drop);
+      tr.scriptAhead.splice(0, drop);
+      tr.patternAhead.splice(0, drop);
+      tr.outAhead.splice(0, drop);
     }
   }
 }
@@ -282,6 +320,39 @@ export async function nudgeScript(
   } catch (e) {
     console.warn('[scriptPlayer] nudge failed:', e);
   }
+}
+
+export type AxisField = 'pattern' | 'blend' | 'speed' | 'offset';
+
+/**
+ * Set a script value outright: `target` is 'global' (field 'offset') or an
+ * axis. `value` is a number, or a shape name for 'pattern'. The backend
+ * clamps, applies at once (easing big blend jumps and shape changes) and
+ * persists after a short debounce.
+ */
+export async function setScriptAxis(target: string, field: AxisField, value: number | PatternKind): Promise<void> {
+  try {
+    const saved = await invoke<ScriptSettings>('script_set_axis', { target, field, value });
+    scriptSettings.set(saved);
+  } catch (e) {
+    console.warn('[scriptPlayer] set failed:', e);
+  }
+}
+
+/** Add or remove a preset chip (kept sorted and deduped by the backend). */
+export async function editScriptPreset(kind: PresetKind, op: 'add' | 'remove', value: number): Promise<void> {
+  try {
+    const saved = await invoke<ScriptSettings>('script_preset', { kind, op, value });
+    scriptSettings.set(saved);
+  } catch (e) {
+    console.warn('[scriptPlayer] preset failed:', e);
+  }
+}
+
+/** Offset in ms, signed: `+50 ms`, `−120 ms`, `±0 ms`. */
+export function formatOffsetMs(ms: number): string {
+  const r = Math.round(ms);
+  return `${r > 0 ? '+' : r < 0 ? '−' : '±'}${Math.abs(r)} ms`;
 }
 
 export type ProfileOp = 'select' | 'number' | 'next' | 'prev' | 'create' | 'delete' | 'restore';

@@ -1,26 +1,51 @@
 <script lang="ts">
-  import { Film, Minus, Plus, RotateCcw, ChevronUp, ChevronDown } from 'lucide-svelte';
+  import { Film, FileText, AudioWaveform, Plug } from 'lucide-svelte';
   import { channelA, channelB } from '$lib/stores/channels';
   import ScriptTraceGraph, { TRACE_COLORS } from './ScriptTraceGraph.svelte';
+  import ScriptValuePill from './ScriptValuePill.svelte';
   import {
     scriptStatus,
     scriptSettings,
     setTraceHeight,
     TRACE_HEIGHT_MIN,
     TRACE_HEIGHT_MAX,
-    nudgeScript,
-    profileAction,
-    formatOffset,
     formatClock,
-    formatSpeed,
     SCRIPT_AXES,
     type ScriptAxisStatus
   } from '$lib/stores/scriptPlayer';
 
   const PLAYER_LABEL: Record<string, string> = { vlc: 'VLC', deovr: 'DeoVR', off: 'Off' };
-  const PATTERN_LABEL: Record<string, string> = { sine: 'Sine', triangle: 'Triangle', saw: 'Saw', square: 'Square' };
+
+  interface Props {
+    /** Open Settings at a tab (the dropdowns link to Settings → Scripts). */
+    onOpenSettings?: (tab: string) => void;
+  }
+  let { onOpenSettings }: Props = $props();
+  const openScripts = () => onOpenSettings?.('scripts');
 
   let status = $derived($scriptStatus);
+
+  /** Axis whose dropdown is open: its pills stay bright. */
+  let openAxis: string | null = $state(null);
+  function keep(axis: string) {
+    return (o: boolean) => {
+      if (o) openAxis = axis;
+      else if (openAxis === axis) openAxis = null;
+    };
+  }
+
+  type Row = ScriptAxisStatus & { linked: boolean };
+  /** The source icon and its tooltip. */
+  function source(row: Row): { kind: 'script' | 'pattern' | 'tcode'; active: boolean; title: string } {
+    const nolink = row.linked ? '' : '\nNo channel parameter is linked to this axis, so it has no effect.';
+    if (row.owned && row.script)
+      return { kind: 'script', active: true, title: `Script: ${row.script}\nThe script drives this axis; WebSocket T-Code for it is ignored.${nolink}` };
+    if (row.script)
+      return { kind: 'script', active: false, title: `Script (idle): ${row.script}\nLoaded but not driving (paused or not connected).${nolink}` };
+    if (row.owned)
+      return { kind: 'pattern', active: true, title: `Pattern only\nNo script for this axis: the pattern alone drives it, scaled by the blend.${nolink}` };
+    return { kind: 'tcode', active: false, title: `T-Code\nNo script for this axis; WebSocket T-Code still drives it. Raise the blend to start a pattern.${nolink}` };
+  }
 
   /** Wave height: follows the saved setting, moves locally while dragging. */
   let dragHeight: number | null = $state(null);
@@ -50,7 +75,7 @@
 
   /** Rows: every linked axis, plus any axis a script loaded for (flagged). */
   let rows = $derived.by(() => {
-    if (!status) return [] as (ScriptAxisStatus & { linked: boolean })[];
+    if (!status) return [] as Row[];
     return status.axes
       .filter((a) => linkedAxes.has(a.axis) || a.script !== null || a.patternBlend > 0)
       .filter((a) => (SCRIPT_AXES as readonly string[]).includes(a.axis))
@@ -59,9 +84,6 @@
 
   let active = $derived(!!status && status.player !== 'off' && status.media !== null);
 
-  let profileDescription = $derived(
-    status?.profiles.find((p) => p.name === status?.activeProfile)?.description ?? ''
-  );
 
   let linkTone = $derived.by(() => {
     if (!status) return 'bg-muted-foreground';
@@ -95,7 +117,7 @@
         {active ? status.media : 'Nothing playing'}
       </span>
       {#if active}
-        <span class="shrink-0 font-mono text-muted-foreground" title="Position (inferred between player updates) / length">
+        <span class="shrink-0 font-mono tabular-nums text-muted-foreground" title="Position (inferred between player updates) / length">
           {formatClock(status.positionMs)} / {formatClock(status.durationMs)}
         </span>
         {#if !status.playing}
@@ -105,46 +127,24 @@
           <span class="shrink-0 font-mono text-muted-foreground" title="Playback rate">{status.rate.toFixed(2)}x</span>
         {/if}
       {/if}
-      <span class="ml-auto flex items-center gap-1.5 shrink-0" title={status.linkDetail ?? ''}>
-        <span class="h-2 w-2 rounded-full {linkTone}"></span>
-        <span class="text-muted-foreground">{linkText}</span>
-      </span>
-    </div>
-
-    <div class="flex items-center gap-2 min-w-0 flex-wrap">
-      {#if status.profiles.length > 0}
-        <label class="flex items-center gap-1 shrink-0" title={profileDescription}>
+      <span class="ml-auto flex items-center gap-1.5 shrink-0" data-testid="now-playing-header-pills">
+        {#if status.profiles.length > 0}
           <span class={label}>Profile</span>
-          <select
-            data-testid="now-playing-profile"
-            class="px-1.5 py-0.5 text-xs bg-muted rounded border border-border"
+          <ScriptValuePill
+            kind="profile"
             value={status.activeProfile}
-            onchange={(e) => profileAction('select', (e.currentTarget as HTMLSelectElement).value)}
-          >
-            {#each status.profiles as p (p.name)}
-              <option value={p.name} title={p.description}>{p.name}</option>
-            {/each}
-          </select>
-        </label>
-      {/if}
-      {#if active}
-        <span
-          class="ml-auto flex items-center gap-0.5 shrink-0"
-          title="Global time offset: shifts every script. Plus plays the scripts later, minus earlier."
-        >
-          <span class="{label} mr-1">Global offset</span>
-          <button class={btn} title="Global offset earlier (scripts play sooner)" onclick={() => nudgeScript('global', 'offset', 'down')}>
-            <Minus class="h-3 w-3" />
-          </button>
-          <span class="font-mono w-14 text-center">{formatOffset(status.globalOffsetMs)}</span>
-          <button class={btn} title="Global offset later (scripts play later)" onclick={() => nudgeScript('global', 'offset', 'up')}>
-            <Plus class="h-3 w-3" />
-          </button>
-          <button class={btn} title="Reset the global offset to 0" onclick={() => nudgeScript('global', 'offset', 'reset')}>
-            <RotateCcw class="h-3 w-3" />
-          </button>
+            profiles={status.profiles}
+            onOpenSettings={openScripts}
+          />
+        {/if}
+        {#if active}
+          <ScriptValuePill kind="goff" value={status.globalOffsetMs} onOpenSettings={openScripts} />
+        {/if}
+        <span class="flex items-center gap-1.5" title={status.linkDetail ?? ''}>
+          <span class="h-2 w-2 rounded-full {linkTone}"></span>
+          <span class="text-muted-foreground">{linkText}</span>
         </span>
-      {/if}
+      </span>
     </div>
 
     {#if active}
@@ -153,106 +153,42 @@
           {status.loadErrors.length} script{status.loadErrors.length === 1 ? '' : 's'} failed to load: {status.loadErrors[0]}
         </div>
       {/if}
-      {#if rows.length > 0}
-        <div class="flex items-center gap-2 {label}" aria-hidden="true">
-          <span class="w-6 shrink-0">Axis</span>
-          <span class="flex-1">Source</span>
-          <span class="w-[4.5rem] text-center">Pattern</span>
-          <span class="w-[4.75rem] text-center">Blend</span>
-          <span class="w-[4.75rem] text-center">Speed</span>
-          <span class="w-[6.5rem] text-center">Offset</span>
-        </div>
-      {/if}
       {#each rows as row (row.axis)}
-        <div class="space-y-1 {row.linked ? '' : 'opacity-60'}">
-        <div class="flex items-center gap-2 min-w-0" data-testid="now-playing-axis-{row.axis}">
-          <span class="font-mono w-6 shrink-0">{row.axis}</span>
-          <span class="flex-1 flex items-center gap-2 min-w-0 overflow-hidden">
-            {#if row.owned && row.script}
-              <span class="shrink-0 rounded px-1.5 py-0.5 bg-primary/15 text-primary" title="The script drives this axis; WebSocket T-Code for it is ignored">Script</span>
-              <span class="truncate text-muted-foreground" title={row.script ?? ''}>{row.script}</span>
-            {:else if row.script}
-              <span class="shrink-0 rounded px-1.5 py-0.5 bg-muted text-muted-foreground" title="A script is loaded but not driving (paused or not connected)">Script (idle)</span>
-              <span class="truncate text-muted-foreground" title={row.script}>{row.script}</span>
-            {:else if row.owned}
-              <span class="shrink-0 rounded px-1.5 py-0.5 bg-primary/15 text-primary" title="No script for this axis: the pattern alone drives it, scaled by the blend">Pattern</span>
-            {:else}
-              <span class="shrink-0 rounded px-1.5 py-0.5 bg-muted text-muted-foreground" title="WebSocket T-Code still drives this axis">T-Code</span>
-              <span class="truncate text-muted-foreground">no script for this axis</span>
-            {/if}
-            {#if !row.linked}
-              <span class="min-w-[2.5rem] truncate text-muted-foreground" title="No channel parameter is linked to this axis, so it has no effect">(no channel linked)</span>
-            {/if}
-          </span>
-
-          <!-- Pattern shape: up/down cycles through the shapes -->
-          <span class="flex items-center shrink-0 w-[4.5rem]" title="{row.axis} pattern shape. Up and down cycle through sine, triangle, saw and square.">
-            <span class="w-12 text-center">{PATTERN_LABEL[row.pattern]}</span>
-            <span class="flex flex-col">
-              <button class="rounded hover:bg-muted leading-none" title="{row.axis}: next pattern shape" aria-label="{row.axis} next pattern" onclick={() => nudgeScript(row.axis, 'pattern', 'up')}>
-                <ChevronUp class="h-3 w-3" />
-              </button>
-              <button class="rounded hover:bg-muted leading-none" title="{row.axis}: previous pattern shape" aria-label="{row.axis} previous pattern" onclick={() => nudgeScript(row.axis, 'pattern', 'down')}>
-                <ChevronDown class="h-3 w-3" />
-              </button>
-            </span>
-          </span>
-
-          <!-- Blend: how much of the pattern is mixed into the script -->
-          <span class="flex items-center shrink-0 w-[4.75rem]" title="{row.axis} pattern blend. 0% is the script alone, 100% is the pattern alone.">
-            <span class="font-mono w-10 text-center {row.patternBlend > 0 ? 'text-primary' : ''}">{Math.round(row.patternBlend * 100)}%</span>
-            <span class="flex flex-col">
-              <button class="rounded hover:bg-muted leading-none" title="{row.axis}: more pattern" aria-label="{row.axis} blend up" onclick={() => nudgeScript(row.axis, 'blend', 'up')}>
-                <ChevronUp class="h-3 w-3" />
-              </button>
-              <button class="rounded hover:bg-muted leading-none" title="{row.axis}: less pattern" aria-label="{row.axis} blend down" onclick={() => nudgeScript(row.axis, 'blend', 'down')}>
-                <ChevronDown class="h-3 w-3" />
-              </button>
-            </span>
-            <button class={btn} title="{row.axis}: blend back to 0% (script only)" aria-label="{row.axis} reset blend" onclick={() => nudgeScript(row.axis, 'blend', 'reset')}>
-              <RotateCcw class="h-3 w-3" />
-            </button>
-          </span>
-
-          <!-- Speed: MFP-style multiplier, 1x = one cycle every 4 s -->
-          <span class="flex items-center shrink-0 w-[4.75rem]" title="{row.axis} pattern speed, as in MultiFunPlayer: 1x is one cycle every 4 s, 16x is 4 cycles a second.">
-            <span class="font-mono w-10 text-center">{formatSpeed(row.patternSpeed)}</span>
-            <span class="flex flex-col">
-              <button class="rounded hover:bg-muted leading-none" title="{row.axis}: pattern faster" aria-label="{row.axis} speed up" onclick={() => nudgeScript(row.axis, 'speed', 'up')}>
-                <ChevronUp class="h-3 w-3" />
-              </button>
-              <button class="rounded hover:bg-muted leading-none" title="{row.axis}: pattern slower" aria-label="{row.axis} speed down" onclick={() => nudgeScript(row.axis, 'speed', 'down')}>
-                <ChevronDown class="h-3 w-3" />
-              </button>
-            </span>
-          </span>
-
-          <!-- Time offset for this axis -->
-          <span class="flex items-center gap-0.5 shrink-0 w-[6.5rem]" title="{row.axis} time offset, added to the global offset. Plus plays this axis's script later, minus earlier.">
-            <button class={btn} title="{row.axis} offset earlier (script plays sooner)" aria-label="{row.axis} offset earlier" onclick={() => nudgeScript(row.axis, 'offset', 'down')}>
-              <Minus class="h-3 w-3" />
-            </button>
-            <span class="font-mono w-12 text-center">{formatOffset(row.offsetMs)}</span>
-            <button class={btn} title="{row.axis} offset later (script plays later)" aria-label="{row.axis} offset later" onclick={() => nudgeScript(row.axis, 'offset', 'up')}>
-              <Plus class="h-3 w-3" />
-            </button>
-            <button class={btn} title="Reset the {row.axis} offset to 0" aria-label="{row.axis} reset offset" onclick={() => nudgeScript(row.axis, 'offset', 'reset')}>
-              <RotateCcw class="h-3 w-3" />
-            </button>
-          </span>
-        </div>
-        {#if row.owned || row.script}
-          <div class="pl-8">
+        {@const src = source(row)}
+        {@const wave = row.owned || !!row.script}
+        <div class="wrap {row.linked ? '' : 'opacity-60'}" data-testid="now-playing-axis-{row.axis}">
+          {#if wave}
             <ScriptTraceGraph axis={row.axis} height={traceHeight} />
+          {/if}
+          <div class="overlay {wave ? 'absolute left-1.5 top-1' : 'py-0.5'}" class:keep={openAxis === row.axis}>
+            <span class="ax">{row.axis}</span>
+            <span
+              class="ico {src.active ? 'text-primary' : 'text-muted-foreground'}"
+              title={src.title}
+              data-testid="now-playing-source-{row.axis}"
+              data-source={src.kind}
+            >
+              {#if src.kind === 'script'}
+                <FileText class="h-3.5 w-3.5" />
+              {:else if src.kind === 'pattern'}
+                <AudioWaveform class="h-3.5 w-3.5" />
+              {:else}
+                <Plug class="h-3.5 w-3.5" />
+              {/if}
+            </span>
+            <ScriptValuePill kind="pattern" axis={row.axis} value={row.pattern} onOpenChange={keep(row.axis)} onOpenSettings={openScripts} />
+            <ScriptValuePill kind="blend" axis={row.axis} value={row.patternBlend} onOpenChange={keep(row.axis)} onOpenSettings={openScripts} />
+            <ScriptValuePill kind="speed" axis={row.axis} value={row.patternSpeed} onOpenChange={keep(row.axis)} onOpenSettings={openScripts} />
+            <ScriptValuePill kind="offset" axis={row.axis} value={row.offsetMs} onOpenChange={keep(row.axis)} onOpenSettings={openScripts} />
           </div>
-        {/if}
         </div>
       {/each}
-      {#if rows.some((r) => r.owned || r.script)}
-        <div class="flex items-center gap-3 pl-8 flex-wrap {label}" data-testid="now-playing-trace-legend">
+      {#if rows.length > 0}
+        <div class="flex items-center gap-3 flex-wrap {label}" data-testid="now-playing-trace-legend">
           <span class="flex items-center gap-1"><span class="inline-block w-3 h-0.5 rounded" style="background: {TRACE_COLORS.script}"></span>Script</span>
           <span class="flex items-center gap-1" title="Faint while its blend is 0%: it shows what would be mixed in"><span class="inline-block w-3 h-0.5 rounded" style="background: {TRACE_COLORS.pattern}"></span>Pattern</span>
           <span class="flex items-center gap-1"><span class="inline-block w-3 h-[3px] rounded" style="background: {TRACE_COLORS.out}"></span>Output</span>
+          <span class="flex items-center gap-1" title="Right of the now line: what the next second is predicted to be">┆ dashed = coming up</span>
           <label class="ml-auto flex items-center gap-1.5" title="Height of each axis's wave">
             <span>Wave height</span>
             <input
@@ -272,3 +208,35 @@
     {/if}
   </div>
 {/if}
+
+<style>
+  .wrap {
+    position: relative;
+  }
+  .overlay {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+    flex-wrap: wrap;
+    opacity: 0.35;
+    transition: opacity 0.15s;
+  }
+  .wrap:hover .overlay,
+  .overlay.keep {
+    opacity: 1;
+  }
+  .ax {
+    font-family: ui-monospace, Consolas, monospace;
+    font-weight: 600;
+    background: hsl(240 10% 10% / 0.85);
+    border-radius: 4px;
+    padding: 0 4px;
+  }
+  .ico {
+    width: 16px;
+    height: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+</style>

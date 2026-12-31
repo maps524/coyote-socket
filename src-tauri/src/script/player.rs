@@ -44,6 +44,10 @@ pub const OFFSET_JUMP_MS: f64 = 1500.0;
 /// from the axis's held value.
 pub const RESUME_GAP_MS: f64 = 1000.0;
 
+/// How far ahead the trace predicts, for the "coming up" part of the graph.
+/// Display only: nothing ahead is ever written.
+pub const LOOKAHEAD_MS: f64 = 1000.0;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TickInput {
     pub now_ms: f64,
@@ -89,6 +93,14 @@ pub struct AxisTrace {
     /// What was written: `lerp(script, pattern, blend)` after any ease or
     /// release ramp.
     pub out: f64,
+    /// Display only: the script `LOOKAHEAD_MS` ahead, same offsets.
+    pub script_ahead: Option<f64>,
+    /// Display only: the pattern shape `LOOKAHEAD_MS` ahead at the current
+    /// speed (`None` when the pattern is not running).
+    pub pattern_ahead: Option<f64>,
+    /// Display only: `blend(script_ahead, pattern_ahead, blend)`, with no
+    /// ease. `None` on release ramps.
+    pub out_ahead: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -204,11 +216,25 @@ impl AxisDriver {
             script?
         };
         let out = self.ease_and_record(target, inp);
+        // Look-ahead, computed after `out` and from read-only queries
+        // (`Sampler::peek`, a pure shape), so it cannot change what is written.
+        let t_ahead = inp.position_ms - inp.global_offset_ms - inp.axis_offset_ms + LOOKAHEAD_MS;
+        let script_ahead = self.sampler.as_ref().map(|s| s.peek(t_ahead));
+        let speed = if pat.speed_hz.is_finite() { pat.speed_hz.clamp(0.0, pattern::MAX_SPEED_HZ) } else { 0.0 };
+        let pattern_ahead = pattern::shape(pat.kind, phase + speed * LOOKAHEAD_MS / 1000.0);
+        let out_ahead = if patterned {
+            Some(pattern::blend(script_ahead, pattern_ahead, pat.blend))
+        } else {
+            script_ahead
+        };
         self.last_trace = Some(AxisTrace {
             script,
             pattern: Some(pat_value),
             blend: if patterned { pat.blend.clamp(0.0, 1.0) } else { 0.0 },
             out,
+            script_ahead,
+            pattern_ahead: Some(pattern_ahead),
+            out_ahead,
         });
         Some(out)
     }
@@ -401,7 +427,15 @@ impl PlayerCore {
                 r.from * (1.0 - smoothstep(p))
             };
             out.writes.push((axis.clone(), v));
-            out.traces.push((axis.clone(), AxisTrace { script: None, pattern: None, blend: 0.0, out: v }));
+            out.traces.push((axis.clone(), AxisTrace {
+                script: None,
+                pattern: None,
+                blend: 0.0,
+                out: v,
+                script_ahead: None,
+                pattern_ahead: None,
+                out_ahead: None,
+            }));
             out.owned_mask |= ownership::mask_for([axis.as_str()]);
         }
         for axis in done {
@@ -882,6 +916,33 @@ mod tests {
         assert_eq!(tr.blend, 0.4);
         let lerp = script + (pat - script) * 0.4;
         assert!((tr.out - lerp).abs() < 1e-9, "blended = lerp: {} vs {lerp}", tr.out);
+        // Look-ahead: the script 1 s on, the sine half a turn on (back to rest).
+        let sa = tr.script_ahead.unwrap();
+        assert!((sa - (5000.0 + 1500.0 + LOOKAHEAD_MS) / 10_000.0).abs() < 1e-9, "script ahead: {sa}");
+        let pa = tr.pattern_ahead.unwrap();
+        assert!((pa - pattern::shape(PatternKind::Sine, 1.5)).abs() < 1e-6, "pattern ahead: {pa}");
+        assert!((tr.out_ahead.unwrap() - (sa + (pa - sa) * 0.4)).abs() < 1e-9);
+    }
+
+    /// The look-ahead is display only: on every tick `out` (and the write)
+    /// is the ramp script at now, while `out_ahead` is the script 1 s on.
+    /// The ramp is position / 10 000, so both are known in closed form.
+    #[test]
+    fn lookahead_never_changes_what_is_written() {
+        let mut c = core_with(&["L0"]);
+        let mut t = 0.0;
+        while t <= 3000.0 {
+            let mut i = cin(t, true, true);
+            i.ease_ms = 0.0;
+            let o = c.tick(&i);
+            let (_, tr) = &o.traces[0];
+            let now = (5000.0 + t) / 10_000.0;
+            let ahead = (5000.0 + t + LOOKAHEAD_MS) / 10_000.0;
+            assert!((value(&o, "L0").unwrap() - now).abs() < 1e-9, "write at t={t}");
+            assert_eq!(Some(tr.out), value(&o, "L0"));
+            assert!((tr.out_ahead.unwrap() - ahead).abs() < 1e-9, "ahead at t={t}");
+            t += 10.0;
+        }
     }
 
     #[test]
@@ -894,6 +955,7 @@ mod tests {
         let (_, tr) = o.traces.iter().find(|(a, _)| a == "L0").unwrap();
         assert_eq!(tr.script, None);
         assert_eq!(Some(tr.out), value(&o, "L0"), "release ramp is traced as output only");
+        assert_eq!((tr.script_ahead, tr.pattern_ahead, tr.out_ahead), (None, None, None), "no look-ahead on a ramp");
     }
 
     #[test]

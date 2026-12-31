@@ -588,6 +588,41 @@ pub struct ScriptSettings {
     /// only; does not affect output.
     #[serde(default = "default_trace_height_px")]
     pub trace_height_px: u32,
+    /// Quick-pick values in the "Now playing" dropdowns. A UI convenience,
+    /// so global rather than part of a behavior profile.
+    #[serde(default)]
+    pub presets: ScriptPresets,
+}
+
+/// Preset chips for the "Now playing" dropdowns. Sorted, no duplicates.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ScriptPresets {
+    /// Pattern blend, 0..1.
+    pub blend: Vec<f64>,
+    /// Pattern speed (MFP multiplier).
+    pub speed: Vec<f64>,
+    /// Time offsets (ms), shared by the axis offsets and the global offset.
+    pub offset_ms: Vec<f64>,
+}
+
+impl Default for ScriptPresets {
+    fn default() -> Self {
+        Self {
+            blend: vec![0.0, 0.25, 0.5, 1.0],
+            speed: vec![0.5, 1.0, 2.0, 4.0, 8.0, 16.0],
+            offset_ms: vec![-200.0, -100.0, 0.0, 100.0, 200.0],
+        }
+    }
+}
+
+/// Sort each preset list, drop non-finite values and near-duplicates.
+pub fn normalize_presets(p: &mut ScriptPresets) {
+    for list in [&mut p.blend, &mut p.speed, &mut p.offset_ms] {
+        list.retain(|v| v.is_finite());
+        list.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        list.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    }
 }
 
 pub const TRACE_HEIGHT_MIN_PX: u32 = 16;
@@ -692,6 +727,7 @@ impl Default for ScriptSettings {
             default_bindings_version: 0,
             binding_conflicts: Vec::new(),
             trace_height_px: default_trace_height_px(),
+            presets: ScriptPresets::default(),
         }
     }
 }

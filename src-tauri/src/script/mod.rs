@@ -231,6 +231,11 @@ pub struct TraceAxis {
     pub pattern: Option<f64>,
     pub blend: f64,
     pub out: f64,
+    /// Display only: predicted values `player::LOOKAHEAD_MS` ahead. `None`
+    /// on release ramps. Never written to the device.
+    pub script_ahead: Option<f64>,
+    pub pattern_ahead: Option<f64>,
+    pub out_ahead: Option<f64>,
 }
 
 /// Every axis the player wrote on one tick.
@@ -276,6 +281,9 @@ impl TraceBatcher {
                     pattern: tr.pattern,
                     blend: tr.blend,
                     out: tr.out,
+                    script_ahead: tr.script_ahead,
+                    pattern_ahead: tr.pattern_ahead,
+                    out_ahead: tr.out_ahead,
                 })
                 .collect(),
         });
@@ -317,6 +325,7 @@ where
     let jump = edit(&mut next)?;
     profiles::normalize(&mut next);
     profiles::sync_active(&mut next);
+    crate::settings::normalize_presets(&mut next.presets);
     if jump {
         sh.jump_epoch += 1;
     }
@@ -431,6 +440,81 @@ pub fn nudge_settings(s: &mut ScriptSettings, target: &str, field: &str, op: &st
         _ => return Err(format!("unknown field {field}")),
     }
     Ok(op == "reset" || field == "pattern")
+}
+
+/// Pure settings edit behind `script_set_axis`: set `field` of `target`
+/// ("global" or an axis) to an absolute `value`, clamped exactly as
+/// `nudge_settings` clamps. `value` is a number, or a shape name for
+/// "pattern". Returns whether the output should ease: a shape change, or a
+/// blend jump larger than one blend step. Offset jumps past
+/// `player::OFFSET_JUMP_MS` are eased by the player itself.
+pub fn set_axis_settings(s: &mut ScriptSettings, target: &str, field: &str, value: &serde_json::Value) -> Result<bool, String> {
+    let num = || {
+        value
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("{field} needs a finite number, got {value}"))
+    };
+    match (target, field) {
+        ("global", "offset") => {
+            s.global_offset_ms = round_ms(num()?);
+            Ok(false)
+        }
+        (axis, "offset" | "blend" | "speed" | "pattern") => {
+            if ownership::axis_index(axis).is_none() {
+                return Err(format!("unknown axis {axis}"));
+            }
+            let entry = s.axes.entry(axis.to_uppercase()).or_default();
+            match field {
+                "offset" => {
+                    entry.offset_ms = round_ms(num()?);
+                    Ok(false)
+                }
+                "blend" => {
+                    let next = round_to(num()?, 1000.0).clamp(0.0, 1.0);
+                    let jump = (next - entry.pattern_blend).abs() > entry.blend_step + 1e-9;
+                    entry.pattern_blend = next;
+                    Ok(jump)
+                }
+                "speed" => {
+                    entry.pattern_speed = round_to(num()?, 1000.0).clamp(0.0, pattern::MAX_SPEED);
+                    Ok(false)
+                }
+                _ => {
+                    let name = value.as_str().ok_or("pattern needs a shape name")?;
+                    let kind: pattern::PatternKind = serde_json::from_value(serde_json::Value::String(name.to_lowercase()))
+                        .map_err(|_| format!("unknown pattern {name}"))?;
+                    let changed = kind != entry.pattern;
+                    entry.pattern = kind;
+                    Ok(changed)
+                }
+            }
+        }
+        _ => Err(format!("unknown field {field}")),
+    }
+}
+
+/// Pure edit behind `script_preset`: add or remove a preset chip. `kind` is
+/// "blend", "speed" or "offset" (shared by the axis and global offsets).
+/// Values are clamped like the settings they jump to, and each list stays
+/// sorted and free of duplicates.
+pub fn edit_preset(s: &mut ScriptSettings, kind: &str, op: &str, value: f64) -> Result<(), String> {
+    if !value.is_finite() {
+        return Err("preset needs a finite number".into());
+    }
+    let (list, v) = match kind {
+        "blend" => (&mut s.presets.blend, round_to(value, 1000.0).clamp(0.0, 1.0)),
+        "speed" => (&mut s.presets.speed, round_to(value, 1000.0).clamp(0.0, pattern::MAX_SPEED)),
+        "offset" => (&mut s.presets.offset_ms, round_ms(value)),
+        _ => return Err(format!("unknown preset kind {kind}")),
+    };
+    match op {
+        "add" => list.push(v),
+        "remove" => list.retain(|x| (x - v).abs() > 1e-6),
+        _ => return Err(format!("unknown preset op {op}")),
+    }
+    crate::settings::normalize_presets(&mut s.presets);
+    Ok(())
 }
 
 fn round_to(v: f64, per_unit: f64) -> f64 {
@@ -806,6 +890,24 @@ pub async fn script_nudge(target: String, field: String, op: String, scale: Opti
     Ok(s)
 }
 
+/// Set one script value outright (pattern, blend, speed, offset, or the
+/// global offset). Applied live, persisted after a short debounce, so a
+/// slider drag applies every step but writes the file once.
+#[tauri::command]
+pub async fn script_set_axis(target: String, field: String, value: serde_json::Value) -> Result<ScriptSettings, String> {
+    let s = update_settings(|cur| set_axis_settings(cur, &target, &field, &value))?;
+    schedule_persist();
+    Ok(s)
+}
+
+/// Add or remove a preset chip (`op` "add" or "remove").
+#[tauri::command]
+pub async fn script_preset(kind: String, op: String, value: f64) -> Result<ScriptSettings, String> {
+    let s = update_settings(|cur| edit_preset(cur, &kind, &op, value).map(|_| false))?;
+    schedule_persist();
+    Ok(s)
+}
+
 /// Profile operations: `op` is "select" (by `name`), "number" (1-based
 /// `number`), "next", "prev", "create" (`name`, from the current behavior),
 /// "delete" (`name`) or "restore" (`name`, a built-in, to shipped values).
@@ -923,6 +1025,70 @@ mod tests {
         nudge_settings(&mut s, "R2", "pattern", "down", 1.0).unwrap();
         nudge_settings(&mut s, "R2", "pattern", "down", 1.0).unwrap();
         assert_eq!(s.axes["R2"].pattern, pattern::PatternKind::Square, "wraps");
+    }
+
+    #[test]
+    fn set_axis_clamps_like_nudge_and_eases_big_jumps() {
+        use serde_json::json;
+        let mut s = ScriptSettings::default();
+        assert_eq!(set_axis_settings(&mut s, "global", "offset", &json!(-250.04)), Ok(false));
+        assert_eq!(s.global_offset_ms, -250.0);
+        set_axis_settings(&mut s, "global", "offset", &json!(1e9)).unwrap();
+        assert_eq!(s.global_offset_ms, 60_000.0, "offsets clamp like nudge");
+        set_axis_settings(&mut s, "l0", "offset", &json!(125.0)).unwrap();
+        assert_eq!(s.axes["L0"].offset_ms, 125.0);
+
+        let step = s.axes["L0"].blend_step;
+        assert_eq!(set_axis_settings(&mut s, "L0", "blend", &json!(step)), Ok(false), "one step is instant");
+        assert_eq!(set_axis_settings(&mut s, "L0", "blend", &json!(0.5)), Ok(true), "a big jump eases");
+        assert_eq!(set_axis_settings(&mut s, "L0", "blend", &json!(0.0)), Ok(true), "a big drop eases too");
+        set_axis_settings(&mut s, "L0", "blend", &json!(7.0)).unwrap();
+        assert_eq!(s.axes["L0"].pattern_blend, 1.0, "blend clamps to 1");
+        set_axis_settings(&mut s, "L0", "blend", &json!(-1.0)).unwrap();
+        assert_eq!(s.axes["L0"].pattern_blend, 0.0);
+
+        set_axis_settings(&mut s, "R2", "speed", &json!(1000.0)).unwrap();
+        assert_eq!(s.axes["R2"].pattern_speed, pattern::MAX_SPEED);
+        set_axis_settings(&mut s, "R2", "speed", &json!(-3.0)).unwrap();
+        assert_eq!(s.axes["R2"].pattern_speed, 0.0);
+        assert_eq!(set_axis_settings(&mut s, "R2", "speed", &json!(2.0004)), Ok(false));
+        assert_eq!(s.axes["R2"].pattern_speed, 2.0);
+
+        assert_eq!(set_axis_settings(&mut s, "R2", "pattern", &json!("Saw")), Ok(true), "a shape change eases");
+        assert_eq!(s.axes["R2"].pattern, pattern::PatternKind::Saw);
+        assert_eq!(set_axis_settings(&mut s, "R2", "pattern", &json!("saw")), Ok(false), "same shape: no ease");
+
+        assert!(set_axis_settings(&mut s, "Z9", "blend", &json!(0.1)).is_err());
+        assert!(set_axis_settings(&mut s, "L0", "blend", &json!("lots")).is_err());
+        assert!(set_axis_settings(&mut s, "L0", "pattern", &json!("wobble")).is_err());
+        assert!(set_axis_settings(&mut s, "global", "blend", &json!(0.1)).is_err());
+        assert!(set_axis_settings(&mut s, "L0", "colour", &json!(0.1)).is_err());
+    }
+
+    #[test]
+    fn presets_stay_sorted_deduped_and_clamped() {
+        let mut s = ScriptSettings::default();
+        assert_eq!(s.presets.speed, vec![0.5, 1.0, 2.0, 4.0, 8.0, 16.0]);
+        edit_preset(&mut s, "speed", "add", 3.0).unwrap();
+        edit_preset(&mut s, "speed", "add", 3.0).unwrap();
+        assert_eq!(s.presets.speed, vec![0.5, 1.0, 2.0, 3.0, 4.0, 8.0, 16.0]);
+        edit_preset(&mut s, "speed", "remove", 0.5).unwrap();
+        assert_eq!(s.presets.speed[0], 1.0);
+        edit_preset(&mut s, "blend", "add", 3.0).unwrap();
+        assert_eq!(*s.presets.blend.last().unwrap(), 1.0, "clamped into range, and deduped with 1.0");
+        assert_eq!(s.presets.blend.iter().filter(|v| **v == 1.0).count(), 1);
+        edit_preset(&mut s, "offset", "add", -150.0).unwrap();
+        assert_eq!(s.presets.offset_ms, vec![-200.0, -150.0, -100.0, 0.0, 100.0, 200.0]);
+        assert!(edit_preset(&mut s, "speed", "add", f64::NAN).is_err());
+        assert!(edit_preset(&mut s, "colour", "add", 1.0).is_err());
+        assert!(edit_preset(&mut s, "speed", "toggle", 1.0).is_err());
+        // Old settings files have no presets: the defaults load.
+        let old: ScriptSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.presets, crate::settings::ScriptPresets::default());
+        // And presets are not part of a behavior profile.
+        profiles::normalize(&mut s);
+        profile_op(&mut s, "next", None, None).unwrap();
+        assert!(s.presets.speed.contains(&3.0), "switching profile keeps presets");
     }
 
     #[test]
@@ -1045,7 +1211,15 @@ mod tests {
 
     #[test]
     fn trace_batches_every_tick_and_stays_quiet_when_idle() {
-        let tr = player::AxisTrace { script: Some(0.2), pattern: Some(0.8), blend: 0.5, out: 0.5 };
+        let tr = player::AxisTrace {
+            script: Some(0.2),
+            pattern: Some(0.8),
+            blend: 0.5,
+            out: 0.5,
+            script_ahead: Some(0.3),
+            pattern_ahead: Some(0.1),
+            out_ahead: Some(0.2),
+        };
         let mut b = TraceBatcher::default();
         b.push(0.0, &[]);
         assert_eq!(b.take_due(100.0), None, "nothing written, nothing emitted");
@@ -1056,8 +1230,20 @@ mod tests {
         assert_eq!(batch.samples[1].t, 110.0);
         assert_eq!(
             batch.samples[0].axes[0],
-            TraceAxis { axis: "L0".into(), script: Some(0.2), pattern: Some(0.8), blend: 0.5, out: 0.5 }
+            TraceAxis {
+                axis: "L0".into(),
+                script: Some(0.2),
+                pattern: Some(0.8),
+                blend: 0.5,
+                out: 0.5,
+                script_ahead: Some(0.3),
+                pattern_ahead: Some(0.1),
+                out_ahead: Some(0.2),
+            }
         );
+        let ax = serde_json::to_value(&batch.samples[0].axes[0]).unwrap();
+        assert_eq!(ax["outAhead"], 0.2, "ahead fields reach the wire in camelCase");
+        assert!(ax.get("scriptAhead").is_some() && ax.get("patternAhead").is_some());
         b.push(120.0, &[("L0".into(), tr)]);
         assert_eq!(b.take_due(130.0), None, "not yet: ~30 events a second");
         assert!(b.take_due(143.0).is_some());

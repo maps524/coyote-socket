@@ -3,7 +3,7 @@
   import { Zap } from 'lucide-svelte';
   import { channelA, channelB } from '$lib/stores/channels.js';
   import { generalSettings } from '$lib/stores/generalSettings.js';
-  import { resolvedChannelA, resolvedChannelB, indicatorOf } from '$lib/stores/resolvedState.js';
+  import { resolvedChannelA, resolvedChannelB, indicatorOf, ghostOf } from '$lib/stores/resolvedState.js';
   import { type ParameterSource } from '$lib/types/modulation.js';
 
   interface Props {
@@ -116,6 +116,11 @@
   let freqBalIndicator = $derived(indicatorOf($resolved.frequency_balance));
   let intBalIndicator = $derived(indicatorOf($resolved.intensity_balance));
   let intensityIndicator = $derived(indicatorOf($resolved.intensity));
+  // Ghost markers: the undelayed input, only for links with a delay.
+  let freqGhost = $derived(ghostOf($resolved.frequency));
+  let freqBalGhost = $derived(ghostOf($resolved.frequency_balance));
+  let intBalGhost = $derived(ghostOf($resolved.intensity_balance));
+  let intensityGhost = $derived(ghostOf($resolved.intensity));
 
   // Build tooltip strings
   let freqTooltip = $derived(`Controls the pulse frequency (1-200 Hz)${shortcuts ? ` <code>${shortcuts.freqDown}/${shortcuts.freqUp}</code>` : ''}`);
@@ -205,6 +210,7 @@
       parameterName="Frequency"
       source={frequencySource}
       indicatorValue={freqIndicator}
+      ghostValue={freqGhost}
       min={1}
       max={200}
       step={1}
@@ -222,6 +228,7 @@
       parameterName="Freq Balance"
       source={frequencyBalanceSource}
       indicatorValue={freqBalIndicator}
+      ghostValue={freqBalGhost}
       min={0}
       max={255}
       step={1}
@@ -238,6 +245,7 @@
       parameterName="Int Balance"
       source={intensityBalanceSource}
       indicatorValue={intBalIndicator}
+      ghostValue={intBalGhost}
       min={0}
       max={255}
       step={1}
@@ -256,6 +264,7 @@
       parameterName="Intensity"
       source={intensitySource}
       indicatorValue={intensityIndicator}
+      ghostValue={intensityGhost}
       min={0}
       max={channel === 'A' ? $generalSettings.channelAMaxIntensity : $generalSettings.channelBMaxIntensity}
       step={2}
